@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { cleanProject } from '../scripts/cleaner.mjs';
+import { detectActiveWordPress } from '../scripts/lib/wp-detect.mjs';
 
 console.log('=== RUNNING SMART CLEANER TEST SUITE ===\n');
 
@@ -208,6 +209,31 @@ await runAsyncTest('Test 3: If a Twenty* theme is the active theme, it is protec
 });
 
 // -----------------------------------------------------------------------------
+// Test 3b: Parent theme declared via Template: header in active child theme is protected
+// -----------------------------------------------------------------------------
+await runAsyncTest('Test 3b: Parent Twenty* theme declared via Template header in active child theme is protected', async () => {
+  const fixtureDir = createFixture('active-child-parent-twenty');
+
+  try {
+    fs.writeFileSync(
+      path.join(fixtureDir, 'wp-content/themes/active-theme/style.css'),
+      '/* Theme Name: Active Child\nTemplate: twentytwentytwo\n*/',
+      'utf8'
+    );
+
+    await cleanProject(fixtureDir, {
+      activePlugins: ['akismet/akismet.php'],
+      activeTheme: 'active-theme'
+    });
+
+    assert(!fs.existsSync(path.join(fixtureDir, 'wp-content/themes/twentytwentyone')), 'unused twentytwentyone should be cleaned');
+    assert(fs.existsSync(path.join(fixtureDir, 'wp-content/themes/twentytwentytwo/style.css')), 'parent theme twentytwentytwo MUST be protected');
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+// -----------------------------------------------------------------------------
 // Test 4: Active hello.php Protection
 // -----------------------------------------------------------------------------
 await runAsyncTest('Test 4: If hello.php is explicitly active, it is NOT cleaned', async () => {
@@ -271,6 +297,82 @@ await runAsyncTest('Test 6: Safety guards against invalid projectPath or non-exi
     },
     /does not exist/
   );
+});
+
+// -----------------------------------------------------------------------------
+// Test 7: Shared detectActiveWordPress helper (wp-detect.mjs)
+// -----------------------------------------------------------------------------
+await runAsyncTest('Test 7: Shared detectActiveWordPress passes DB credentials via stdin JSON and rejects invalid prefix', async () => {
+  const fixtureDir = createFixture('wp-detect');
+  try {
+    // Missing wp-config.php returns empty fallback
+    assert.deepStrictEqual(detectActiveWordPress(fixtureDir), { activePlugins: [], activeTheme: null });
+
+    // Valid wp-config.php passes credentials via stdin JSON (never in argv)
+    fs.writeFileSync(
+      path.join(fixtureDir, 'wp-config.php'),
+      `<?php
+define('DB_NAME', 'acme_db');
+define('DB_USER', 'acme_user');
+define('DB_PASSWORD', 's3cr3t!pass');
+define('DB_HOST', '127.0.0.1:3307');
+$table_prefix = 'wp_';
+`,
+      'utf8'
+    );
+
+    let capturedArgs = null;
+    let capturedStdin = null;
+    const detected = detectActiveWordPress(fixtureDir, {
+      phpBin: '/mock/php',
+      runner: (bin, args, opts) => {
+        assert.strictEqual(bin, '/mock/php');
+        capturedArgs = args;
+        capturedStdin = opts.input;
+        return JSON.stringify({
+          active_plugins: ['acme-custom-plugin/acme-custom-plugin.php'],
+          active_theme: 'acme-child'
+        });
+      }
+    });
+
+    assert.deepStrictEqual(detected, {
+      activePlugins: ['acme-custom-plugin/acme-custom-plugin.php'],
+      activeTheme: 'acme-child'
+    });
+    assert.ok(!capturedArgs.join(' ').includes('s3cr3t!pass'), 'DB password must never be in argv');
+    const parsedStdin = JSON.parse(capturedStdin);
+    assert.strictEqual(parsedStdin.host, '127.0.0.1');
+    assert.strictEqual(parsedStdin.port, 3307);
+    assert.strictEqual(parsedStdin.name, 'acme_db');
+    assert.strictEqual(parsedStdin.pass, 's3cr3t!pass');
+    assert.strictEqual(parsedStdin.prefix, 'wp_');
+
+    // Invalid table prefix falls back safely without invoking PHP
+    fs.writeFileSync(
+      path.join(fixtureDir, 'wp-config.php'),
+      `<?php
+define('DB_NAME', 'acme_db');
+define('DB_USER', 'acme_user');
+define('DB_PASSWORD', 'pass');
+define('DB_HOST', 'localhost');
+$table_prefix = 'wp_; DROP TABLE users;--';
+`,
+      'utf8'
+    );
+    let runnerInvoked = false;
+    const rejected = detectActiveWordPress(fixtureDir, {
+      phpBin: '/mock/php',
+      runner: () => {
+        runnerInvoked = true;
+        return '{}';
+      }
+    });
+    assert.strictEqual(runnerInvoked, false, 'Runner must not be invoked on invalid table prefix');
+    assert.deepStrictEqual(rejected, { activePlugins: [], activeTheme: null });
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
 });
 
 console.log('\n===================================================');

@@ -7,10 +7,11 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { runHandover, parseArgs, formatDualSize } from '../scripts/handover.mjs';
+import { calculateDirSize } from '../scripts/bundler.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -113,6 +114,7 @@ await runAsyncTest('Test 1: parseArgs correctly parses all CLI flags with = and 
   // Test defaults
   const defaults = parseArgs([]);
   assert.strictEqual(defaults.parentThemeMode, 'bundle');
+  assert.deepStrictEqual(defaults.customPlugins, []);
   assert.strictEqual(defaults.regenerateSalts, false);
   assert.strictEqual(defaults.cleanInactivePlugins, false);
   assert.strictEqual(defaults.skipClean, false);
@@ -128,6 +130,7 @@ await runAsyncTest('Test 1: parseArgs correctly parses all CLI flags with = and 
     '--path=/custom/wp/path',
     '--output=/custom/output/dist',
     '--parent-theme-mode=external-license',
+    '--custom-plugins=acme-custom-plugin,extra-addon',
     '--regenerate-salts',
     '--clean-inactive-plugins',
     '--skip-clean',
@@ -141,6 +144,7 @@ await runAsyncTest('Test 1: parseArgs correctly parses all CLI flags with = and 
   assert.strictEqual(parsedEqual.path, path.resolve('/custom/wp/path'));
   assert.strictEqual(parsedEqual.output, path.resolve('/custom/output/dist'));
   assert.strictEqual(parsedEqual.parentThemeMode, 'external-license');
+  assert.deepStrictEqual(parsedEqual.customPlugins, ['acme-custom-plugin', 'extra-addon']);
   assert.strictEqual(parsedEqual.regenerateSalts, true);
   assert.strictEqual(parsedEqual.cleanInactivePlugins, true);
   assert.strictEqual(parsedEqual.skipClean, true);
@@ -156,12 +160,14 @@ await runAsyncTest('Test 1: parseArgs correctly parses all CLI flags with = and 
     '--path', '/another/wp',
     '--output', '/another/out',
     '--parent-theme-mode', 'bundle',
+    '--custom-plugins', 'acme-custom-plugin',
     '--auth-token', 'mytoken',
     '-h'
   ]);
   assert.strictEqual(parsedSpace.path, path.resolve('/another/wp'));
   assert.strictEqual(parsedSpace.output, path.resolve('/another/out'));
   assert.strictEqual(parsedSpace.parentThemeMode, 'bundle');
+  assert.deepStrictEqual(parsedSpace.customPlugins, ['acme-custom-plugin']);
   assert.strictEqual(parsedSpace.authToken, 'mytoken');
   assert.strictEqual(parsedSpace.help, true);
 });
@@ -243,9 +249,10 @@ await runAsyncTest('Test 3: runHandover executes full sequential pipeline and re
     assert.ok(configContent.includes('WP_HOME'), 'wp-config.php should have dynamic URL snippet');
     assert.ok(configContent.includes('AUTH_KEY'), 'wp-config.php should have AUTH_KEY');
 
-    // Step 4: Installer setup.php created
+    // Step 4: Installer setup.php created in outputDir and NOT leaked into source project root
     const installerPath = path.join(outputDir, 'setup.php');
     assert.ok(fs.existsSync(installerPath), 'setup.php must exist in outputDir');
+    assert.strictEqual(fs.existsSync(path.join(fixtureDir, 'setup.php')), false, 'setup.php must NOT pollute source project root');
     const installerContent = fs.readFileSync(installerPath, 'utf8');
     assert.ok(installerContent.includes(result.authToken), 'setup.php must contain authToken');
 
@@ -265,9 +272,12 @@ await runAsyncTest('Test 3: runHandover executes full sequential pipeline and re
       assert.ok(row.base10, 'Table row must have base10 format');
     }
 
-    // 4. Verify Console Output contains ASCII Table and setup.php URL
+    // 4. Verify Console Output contains ASCII Table, clean setup.php URL (without ?key= token leak), and separate authToken
     const joinedLogs = logs.join('\n');
-    assert.ok(joinedLogs.includes('setup.php?key=' + result.authToken), 'Console output must contain setup.php link with token');
+    assert.ok(joinedLogs.includes('setup.php'), 'Console output must contain setup.php URL');
+    assert.ok(!joinedLogs.includes('setup.php?key='), 'Console output must NOT append authToken in URL query string (?key=)');
+    assert.ok(!joinedLogs.includes('setup.php?token='), 'Console output must NOT append authToken in URL query string (?token=)');
+    assert.ok(joinedLogs.includes(result.authToken), 'Console output must display Secret Auth Token separately');
     assert.ok(joinedLogs.includes('Windows Explorer') || joinedLogs.includes('Base-2'), 'Console output must show Base-2 Explorer column');
     assert.ok(joinedLogs.includes('Standard') || joinedLogs.includes('Base-10'), 'Console output must show Base-10 Decimal column');
   } finally {
@@ -319,6 +329,7 @@ await runAsyncTest('Test 5: CLI invocation via child_process works cleanly for -
   const helpOutput = execFileSync('node', [SCRIPT_PATH, '--help'], { encoding: 'utf8' });
   assert.ok(helpOutput.includes('--path'), 'Help output must explain --path');
   assert.ok(helpOutput.includes('--parent-theme-mode'), 'Help output must explain --parent-theme-mode');
+  assert.ok(helpOutput.includes('--custom-plugins'), 'Help output must explain --custom-plugins');
   assert.ok(helpOutput.includes('--regenerate-salts'), 'Help output must explain --regenerate-salts');
   assert.ok(helpOutput.includes('--dry-run'), 'Help output must explain --dry-run');
 
@@ -335,6 +346,58 @@ await runAsyncTest('Test 5: CLI invocation via child_process works cleanly for -
     assert.ok(dryRunOutput.includes('DRY RUN') || dryRunOutput.includes('dry-run') || dryRunOutput.includes('Dry Run'), 'Dry run must announce dry-run execution');
     // Verify files were NOT deleted during dry-run
     assert.ok(fs.existsSync(path.join(fixtureDir, 'backup.bak')), 'backup.bak should NOT be deleted in dry run');
+  } finally {
+    try {
+      fs.rmSync(fixtureDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+// =============================================================================
+// TEST 6: --dry-run uses real detectThemeHierarchy() and calculateDirSize()
+// =============================================================================
+await runAsyncTest('Test 6: runHandover --dry-run uses real detectThemeHierarchy() and calculateDirSize() instead of hardcoded flatsome/fake sizes', async () => {
+  const fixtureDir = createProjectFixture('TestRealDryRun');
+  const outputDir = path.join(fixtureDir, 'dong_goi_dry_run');
+
+  // Replace flatsome themes with astra + astra-child to prove dry-run detects real themes
+  const themesDir = path.join(fixtureDir, 'wp-content', 'themes');
+  fs.rmSync(path.join(themesDir, 'flatsome'), { recursive: true, force: true });
+  fs.rmSync(path.join(themesDir, 'flatsome-child'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(themesDir, 'astra'), { recursive: true });
+  fs.writeFileSync(path.join(themesDir, 'astra', 'style.css'), '/* Theme Name: Astra */', 'utf8');
+  fs.mkdirSync(path.join(themesDir, 'astra-child'), { recursive: true });
+  fs.writeFileSync(path.join(themesDir, 'astra-child', 'style.css'), '/* Theme Name: Astra Child\nTemplate: astra\n*/', 'utf8');
+
+  // Add a custom plugin
+  const customPluginDir = path.join(fixtureDir, 'wp-content', 'plugins', 'acme-custom-plugin');
+  fs.mkdirSync(customPluginDir, { recursive: true });
+  fs.writeFileSync(path.join(customPluginDir, 'acme-custom-plugin.php'), '<?php // Acme', 'utf8');
+
+  try {
+    const result = await runHandover({
+      path: fixtureDir,
+      output: outputDir,
+      dryRun: true,
+      customPlugins: ['acme-custom-plugin']
+    });
+
+    const names = result.packages.map(p => p.name);
+    assert.ok(names.includes('astra.zip'), 'Dry-run must detect real parent theme astra.zip');
+    assert.ok(names.includes('astra-child.zip'), 'Dry-run must detect real child theme astra-child.zip');
+    assert.ok(names.includes('acme-custom-plugin.zip'), 'Dry-run must include requested custom plugin');
+    assert.ok(!names.includes('flatsome.zip'), 'Dry-run must NOT hardcode flatsome.zip');
+
+    const astraPkg = result.packages.find(p => p.name === 'astra.zip');
+    const astraChildPkg = result.packages.find(p => p.name === 'astra-child.zip');
+    const customPluginPkg = result.packages.find(p => p.name === 'acme-custom-plugin.zip');
+    const sqlPkg = result.packages.find(p => p.name === 'mock_handover_db_database.sql');
+
+    assert.strictEqual(astraPkg.sizeBytes, calculateDirSize(path.join(themesDir, 'astra')));
+    assert.strictEqual(astraChildPkg.sizeBytes, calculateDirSize(path.join(themesDir, 'astra-child')));
+    assert.strictEqual(customPluginPkg.sizeBytes, calculateDirSize(customPluginDir));
+    assert.strictEqual(sqlPkg.sizeBytes, 0, 'Non-existent SQL dump in dry-run must report 0 bytes, not fake 15728640');
+    assert.strictEqual(fs.existsSync(outputDir), false, 'Dry-run must NOT create outputDir on disk');
   } finally {
     try {
       fs.rmSync(fixtureDir, { recursive: true, force: true });

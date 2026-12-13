@@ -1,6 +1,7 @@
 {
   "name": "wordpress-agent-skills",
   "version": "1.0.0",
+  "private": true,
   "description": "Multi-agent WordPress skill pack for Antigravity, Claude Code, and Codex",
   "type": "module",
   "bin": {

@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { safeReplaceSerialized } from './safe_replacer.mjs';
 import { findBinary } from './lib/find-binary.mjs';
@@ -92,15 +92,43 @@ export function readDbConfig(projectPath) {
 }
 
 /**
+ * Thực thi script PHP tạm thời và truyền cấu hình nhạy cảm qua stdin JSON
+ * (không truyền mật khẩu qua argv, đảm bảo xóa file tạm trong finally).
+ */
+function runPhpScriptWithStdin(phpBin, phpCode, payload, runner = execFileSync) {
+  const tempScript = path.join(
+    os.tmpdir(),
+    `wp-db-helper-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.php`
+  );
+  try {
+    fs.writeFileSync(tempScript, phpCode, { encoding: 'utf8', mode: 0o600 });
+    return runner(phpBin, [tempScript], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+  } finally {
+    try {
+      if (fs.existsSync(tempScript)) fs.unlinkSync(tempScript);
+    } catch {}
+  }
+}
+
+/**
  * Kiểm tra kết nối tới cơ sở dữ liệu MySQL bằng PHP PDO.
  */
-function verifyDbConnection(dbConfig, phpBin) {
+function verifyDbConnection(dbConfig, phpBin, runner = execFileSync) {
   const testPhp = `<?php
-    $host = $argv[1];
-    $port = (int)$argv[2];
-    $dbname = $argv[3];
-    $user = $argv[4];
-    $pass = $argv[5];
+    $cfg = json_decode(file_get_contents('php://stdin'), true);
+    if (!is_array($cfg)) {
+      echo json_encode(['connected' => false, 'error' => 'Invalid stdin config']);
+      exit(1);
+    }
+    $host = (string)($cfg['host'] ?? 'localhost');
+    $port = (int)($cfg['port'] ?? 3306);
+    $dbname = (string)($cfg['dbname'] ?? '');
+    $user = (string)($cfg['user'] ?? '');
+    $pass = (string)($cfg['pass'] ?? '');
     try {
       $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
       $pdo = new PDO($dsn, $user, $pass, [
@@ -115,20 +143,16 @@ function verifyDbConnection(dbConfig, phpBin) {
     }
   `;
 
-  const tempScript = path.join(os.tmpdir(), `wp-db-verify-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.php`);
-  fs.writeFileSync(tempScript, testPhp, 'utf8');
-
   try {
-    const output = execFileSync(phpBin, [
-      tempScript,
-      dbConfig.dbHost,
-      String(dbConfig.dbPort),
-      dbConfig.dbName,
-      dbConfig.dbUser,
-      dbConfig.dbPassword
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const output = runPhpScriptWithStdin(phpBin, testPhp, {
+      host: dbConfig.dbHost,
+      port: dbConfig.dbPort,
+      dbname: dbConfig.dbName,
+      user: dbConfig.dbUser,
+      pass: dbConfig.dbPassword
+    }, runner);
 
-    const parsed = JSON.parse(output.trim());
+    const parsed = JSON.parse(String(output).trim());
     if (!parsed.connected) {
       throw new Error(`Database connection failed: ${parsed.error}`);
     }
@@ -141,47 +165,38 @@ function verifyDbConnection(dbConfig, phpBin) {
       } catch {}
     }
     throw new Error(`Database connection failed: ${msg}`);
-  } finally {
-    try {
-      if (fs.existsSync(tempScript)) fs.unlinkSync(tempScript);
-    } catch {}
   }
 }
 
 /**
  * Lấy danh sách tất cả các bảng trong database.
  */
-function getDbTableList(dbConfig, phpBin) {
+function getDbTableList(dbConfig, phpBin, runner = execFileSync) {
   const scriptPhp = `<?php
-    $host = $argv[1];
-    $port = (int)$argv[2];
-    $dbname = $argv[3];
-    $user = $argv[4];
-    $pass = $argv[5];
+    $cfg = json_decode(file_get_contents('php://stdin'), true);
+    if (!is_array($cfg)) {
+      exit(1);
+    }
+    $host = (string)($cfg['host'] ?? 'localhost');
+    $port = (int)($cfg['port'] ?? 3306);
+    $dbname = (string)($cfg['dbname'] ?? '');
+    $user = (string)($cfg['user'] ?? '');
+    $pass = (string)($cfg['pass'] ?? '');
     $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
     $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
     $stmt = $pdo->query("SHOW TABLES");
     $tables = $stmt->fetchAll(PDO::FETCH_COLUMN);
     echo json_encode($tables);
   `;
-  const tempScript = path.join(os.tmpdir(), `wp-db-tables-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.php`);
-  fs.writeFileSync(tempScript, scriptPhp, 'utf8');
 
-  try {
-    const output = execFileSync(phpBin, [
-      tempScript,
-      dbConfig.dbHost,
-      String(dbConfig.dbPort),
-      dbConfig.dbName,
-      dbConfig.dbUser,
-      dbConfig.dbPassword
-    ], { encoding: 'utf8' });
-    return JSON.parse(output.trim());
-  } finally {
-    try {
-      if (fs.existsSync(tempScript)) fs.unlinkSync(tempScript);
-    } catch {}
-  }
+  const output = runPhpScriptWithStdin(phpBin, scriptPhp, {
+    host: dbConfig.dbHost,
+    port: dbConfig.dbPort,
+    dbname: dbConfig.dbName,
+    user: dbConfig.dbUser,
+    pass: dbConfig.dbPassword
+  }, runner);
+  return JSON.parse(String(output).trim());
 }
 
 /**
@@ -192,18 +207,31 @@ function getDbTableList(dbConfig, phpBin) {
  * @returns {Promise<{transientsDeleted: number, logsDeleted: number}>}
  */
 export async function purgeDatabaseTransients(dbConfig, options = {}) {
-  const phpBin = findPhpBinary();
+  const phpBin = options.phpBin || findPhpBinary();
   if (!phpBin) {
     throw new Error('PHP binary not found for database purging');
   }
 
+  if (!/^[A-Za-z0-9_]+$/.test(dbConfig.tablePrefix || '')) {
+    throw new Error(`Invalid table prefix: ${dbConfig.tablePrefix}`);
+  }
+
   const scriptPhp = `<?php
-    $host = $argv[1];
-    $port = (int)$argv[2];
-    $dbname = $argv[3];
-    $user = $argv[4];
-    $pass = $argv[5];
-    $prefix = $argv[6];
+    $cfg = json_decode(file_get_contents('php://stdin'), true);
+    if (!is_array($cfg)) {
+      echo json_encode(['success' => false, 'error' => 'Invalid stdin config']);
+      exit(1);
+    }
+    $host = (string)($cfg['host'] ?? 'localhost');
+    $port = (int)($cfg['port'] ?? 3306);
+    $dbname = (string)($cfg['dbname'] ?? '');
+    $user = (string)($cfg['user'] ?? '');
+    $pass = (string)($cfg['pass'] ?? '');
+    $prefix = (string)($cfg['prefix'] ?? 'wp_');
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $prefix)) {
+      echo json_encode(['success' => false, 'error' => 'Invalid table prefix']);
+      exit(1);
+    }
 
     try {
       $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
@@ -238,21 +266,19 @@ export async function purgeDatabaseTransients(dbConfig, options = {}) {
     }
   `;
 
-  const tempScript = path.join(os.tmpdir(), `wp-db-purge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.php`);
-  fs.writeFileSync(tempScript, scriptPhp, 'utf8');
+  const runner = options.runner || execFileSync;
 
   try {
-    const output = execFileSync(phpBin, [
-      tempScript,
-      dbConfig.dbHost,
-      String(dbConfig.dbPort),
-      dbConfig.dbName,
-      dbConfig.dbUser,
-      dbConfig.dbPassword,
-      dbConfig.tablePrefix
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const output = runPhpScriptWithStdin(phpBin, scriptPhp, {
+      host: dbConfig.dbHost,
+      port: dbConfig.dbPort,
+      dbname: dbConfig.dbName,
+      user: dbConfig.dbUser,
+      pass: dbConfig.dbPassword,
+      prefix: dbConfig.tablePrefix
+    }, runner);
 
-    const result = JSON.parse(output.trim());
+    const result = JSON.parse(String(output).trim());
     if (!result.success) {
       throw new Error(`Failed to purge database transients: ${result.error}`);
     }
@@ -269,10 +295,6 @@ export async function purgeDatabaseTransients(dbConfig, options = {}) {
       } catch {}
     }
     throw new Error(`Failed to purge database transients: ${msg}`);
-  } finally {
-    try {
-      if (fs.existsSync(tempScript)) fs.unlinkSync(tempScript);
-    } catch {}
   }
 }
 
@@ -280,24 +302,31 @@ export async function purgeDatabaseTransients(dbConfig, options = {}) {
  * Thực hiện xuất database bằng công cụ mysqldump CLI chuẩn.
  */
 function dumpWithMysqldump(dbConfig, outputPath, mysqldumpBin) {
+  const charset = dbConfig.dbCharset || 'utf8mb4';
+  if (!/^[A-Za-z0-9_]+$/.test(charset)) {
+    throw new Error(`Invalid database charset: ${charset}`);
+  }
+
   const args = [
-    `--default-character-set=${dbConfig.dbCharset || 'utf8mb4'}`,
+    `--default-character-set=${charset}`,
     '--add-drop-table',
     '--quick',
     '--single-transaction',
     `-h${dbConfig.dbHost}`,
     `-P${dbConfig.dbPort}`,
     `-u${dbConfig.dbUser}`,
+    `--result-file=${outputPath}`,
+    dbConfig.dbName
   ];
 
+  const env = { ...process.env };
   if (dbConfig.dbPassword) {
-    args.push(`-p${dbConfig.dbPassword}`);
+    env.MYSQL_PWD = dbConfig.dbPassword;
+  } else {
+    delete env.MYSQL_PWD;
   }
 
-  args.push(`--result-file=${outputPath}`);
-  args.push(dbConfig.dbName);
-
-  execFileSync(mysqldumpBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  execFileSync(mysqldumpBin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
     throw new Error('mysqldump completed but output file is missing or empty');
@@ -307,15 +336,29 @@ function dumpWithMysqldump(dbConfig, outputPath, mysqldumpBin) {
 /**
  * Thực hiện xuất database bằng script PHP Fallback (PDO/mysqli) với phân trang theo lô 500 dòng.
  */
-function dumpWithPhpFallback(dbConfig, outputPath, phpBin) {
+function dumpWithPhpFallback(dbConfig, outputPath, phpBin, runner = execFileSync) {
+  const charset = dbConfig.dbCharset || 'utf8mb4';
+  if (!/^[A-Za-z0-9_]+$/.test(charset)) {
+    throw new Error(`Invalid database charset: ${charset}`);
+  }
+
   const fallbackPhp = `<?php
-    $host = $argv[1];
-    $port = (int)$argv[2];
-    $dbname = $argv[3];
-    $user = $argv[4];
-    $pass = $argv[5];
-    $charset = !empty($argv[6]) ? $argv[6] : 'utf8mb4';
-    $outputPath = $argv[7];
+    $cfg = json_decode(file_get_contents('php://stdin'), true);
+    if (!is_array($cfg)) {
+      echo json_encode(['success' => false, 'error' => 'Invalid stdin config']);
+      exit(1);
+    }
+    $host = (string)($cfg['host'] ?? 'localhost');
+    $port = (int)($cfg['port'] ?? 3306);
+    $dbname = (string)($cfg['dbname'] ?? '');
+    $user = (string)($cfg['user'] ?? '');
+    $pass = (string)($cfg['pass'] ?? '');
+    $charset = !empty($cfg['charset']) ? (string)$cfg['charset'] : 'utf8mb4';
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $charset)) {
+      echo json_encode(['success' => false, 'error' => 'Invalid charset']);
+      exit(1);
+    }
+    $outputPath = (string)($cfg['outputPath'] ?? '');
 
     try {
       $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset={$charset}";
@@ -347,29 +390,30 @@ function dumpWithPhpFallback(dbConfig, outputPath, phpBin) {
       $tables = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
       foreach ($tables as $table) {
-        fwrite($fp, "--\n-- Table structure for table \`{$table}\`\n--\n\n");
-        fwrite($fp, "DROP TABLE IF EXISTS \`{$table}\`;\n");
+        $safeTable = str_replace('\`', '\`\`', $table);
+        fwrite($fp, "--\n-- Table structure for table \`{$safeTable}\`\n--\n\n");
+        fwrite($fp, "DROP TABLE IF EXISTS \`{$safeTable}\`;\n");
         fwrite($fp, "/*!40101 SET @saved_cs_client     = @@character_set_client */;\n");
         fwrite($fp, "/*!40101 SET character_set_client = {$charset} */;\n");
 
-        $createStmt = $pdo->query("SHOW CREATE TABLE \`{$table}\`");
+        $createStmt = $pdo->query("SHOW CREATE TABLE \`{$safeTable}\`");
         $createRow = $createStmt->fetch(PDO::FETCH_NUM);
         $createSql = $createRow[1];
         fwrite($fp, "{$createSql};\n");
         fwrite($fp, "/*!40101 SET character_set_client = @saved_cs_client */;\n\n");
 
-        $countStmt = $pdo->query("SELECT COUNT(*) FROM \`{$table}\`");
+        $countStmt = $pdo->query("SELECT COUNT(*) FROM \`{$safeTable}\`");
         $totalRows = (int)$countStmt->fetchColumn();
 
         if ($totalRows > 0) {
-          fwrite($fp, "--\n-- Dumping data for table \`{$table}\`\n--\n\n");
-          fwrite($fp, "LOCK TABLES \`{$table}\` WRITE;\n");
-          fwrite($fp, "/*!40000 ALTER TABLE \`{$table}\` DISABLE KEYS */;\n");
+          fwrite($fp, "--\n-- Dumping data for table \`{$safeTable}\`\n--\n\n");
+          fwrite($fp, "LOCK TABLES \`{$safeTable}\` WRITE;\n");
+          fwrite($fp, "/*!40000 ALTER TABLE \`{$safeTable}\` DISABLE KEYS */;\n");
 
           $batchSize = 500;
           $offset = 0;
           while ($offset < $totalRows) {
-            $dataStmt = $pdo->query("SELECT * FROM \`{$table}\` LIMIT {$batchSize} OFFSET {$offset}");
+            $dataStmt = $pdo->query("SELECT * FROM \`{$safeTable}\` LIMIT {$batchSize} OFFSET {$offset}");
             $rows = $dataStmt->fetchAll(PDO::FETCH_NUM);
             if (empty($rows)) {
               break;
@@ -388,11 +432,11 @@ function dumpWithPhpFallback(dbConfig, outputPath, phpBin) {
               $rowStrings[] = '(' . implode(',', $escapedVals) . ')';
             }
 
-            fwrite($fp, "INSERT INTO \`{$table}\` VALUES \n" . implode(",\n", $rowStrings) . ";\n");
+            fwrite($fp, "INSERT INTO \`{$safeTable}\` VALUES \n" . implode(",\n", $rowStrings) . ";\n");
             $offset += count($rows);
           }
 
-          fwrite($fp, "/*!40000 ALTER TABLE \`{$table}\` ENABLE KEYS */;\n");
+          fwrite($fp, "/*!40000 ALTER TABLE \`{$safeTable}\` ENABLE KEYS */;\n");
           fwrite($fp, "UNLOCK TABLES;\n\n");
         }
       }
@@ -426,22 +470,18 @@ function dumpWithPhpFallback(dbConfig, outputPath, phpBin) {
     }
   `;
 
-  const tempScript = path.join(os.tmpdir(), `wp-db-fallback-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.php`);
-  fs.writeFileSync(tempScript, fallbackPhp, 'utf8');
-
   try {
-    const output = execFileSync(phpBin, [
-      tempScript,
-      dbConfig.dbHost,
-      String(dbConfig.dbPort),
-      dbConfig.dbName,
-      dbConfig.dbUser,
-      dbConfig.dbPassword,
-      dbConfig.dbCharset || 'utf8mb4',
+    const output = runPhpScriptWithStdin(phpBin, fallbackPhp, {
+      host: dbConfig.dbHost,
+      port: dbConfig.dbPort,
+      dbname: dbConfig.dbName,
+      user: dbConfig.dbUser,
+      pass: dbConfig.dbPassword,
+      charset,
       outputPath
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    }, runner);
 
-    const result = JSON.parse(output.trim());
+    const result = JSON.parse(String(output).trim());
     if (!result.success) {
       throw new Error(`PHP Fallback Dump error: ${result.error}`);
     }
@@ -455,10 +495,6 @@ function dumpWithPhpFallback(dbConfig, outputPath, phpBin) {
       } catch {}
     }
     throw new Error(`PHP Fallback Dump error: ${msg}`);
-  } finally {
-    try {
-      if (fs.existsSync(tempScript)) fs.unlinkSync(tempScript);
-    } catch {}
   }
 }
 
@@ -486,37 +522,39 @@ export async function dumpDatabase(projectPath, outputPath, options = {}) {
     fs.mkdirSync(outputDir, { recursive: true });
   }
 
-  const phpBin = findPhpBinary();
+  const phpBin = options.phpBin || findPhpBinary();
   if (!phpBin) {
     throw new Error('PHP binary not found. PHP is required for database operations.');
   }
 
+  const runner = options.runner || execFileSync;
+
   // 1. Xác thực kết nối DB trước khi thực hiện
-  verifyDbConnection(dbConfig, phpBin);
+  verifyDbConnection(dbConfig, phpBin, runner);
 
   // 2. Dọn rác transients nếu được bật (mặc định: true)
   let transientsPurged = { transientsDeleted: 0, logsDeleted: 0 };
   if (options.purgeTransients !== false) {
-    transientsPurged = await purgeDatabaseTransients(dbConfig, options);
+    transientsPurged = await purgeDatabaseTransients(dbConfig, { ...options, phpBin, runner });
   }
 
   // 3. Lấy danh sách bảng để đối chiếu
-  const tables = getDbTableList(dbConfig, phpBin);
+  const tables = getDbTableList(dbConfig, phpBin, runner);
   const totalTables = tables.length;
 
   // 4. Quyết định phương thức dump (ưu tiên mysqldump, fallback sang PHP)
   let method = 'mysqldump';
-  const mysqldumpBin = findMysqldumpBinary();
+  const mysqldumpBin = options.forcePhpFallback ? null : findMysqldumpBinary();
 
   if (options.forcePhpFallback || !mysqldumpBin) {
-    dumpWithPhpFallback(dbConfig, resolvedOutputPath, phpBin);
+    dumpWithPhpFallback(dbConfig, resolvedOutputPath, phpBin, runner);
     method = 'php_fallback';
   } else {
     try {
       dumpWithMysqldump(dbConfig, resolvedOutputPath, mysqldumpBin);
     } catch {
       // Nếu mysqldump gặp lỗi, tự động chuyển sang PHP Fallback
-      dumpWithPhpFallback(dbConfig, resolvedOutputPath, phpBin);
+      dumpWithPhpFallback(dbConfig, resolvedOutputPath, phpBin, runner);
       method = 'php_fallback';
     }
   }

@@ -12,33 +12,41 @@
 if (!defined('WP_HOME') || !defined('WP_SITEURL')) {
     // Chi ap dung khi truy cap qua Web Server, khong can thiep khi chay qua CLI
     if (php_sapi_name() !== 'cli' && isset($_SERVER['HTTP_HOST'])) {
-        // 1. Nhan dien giao thuc SSL/HTTPS (ho tro ca Reverse Proxy / Cloudflare)
-        $is_https = (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) !== 'off')
-            || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
-            || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https')
-            || (!empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower($_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
+        // 1. Kiem tra HTTP_HOST bang regex chat de chong Host Header Injection
+        $raw_host = trim((string)$_SERVER['HTTP_HOST']);
+        if (preg_match('/^[a-z0-9.-]+(:\d+)?$/i', $raw_host)) {
+            // 2. Nhan dien giao thuc SSL/HTTPS (chi tin cay X-Forwarded-Proto/SSL khi bat co WP_TRUST_PROXY_HEADERS)
+            $trust_proxy = defined('WP_TRUST_PROXY_HEADERS') && WP_TRUST_PROXY_HEADERS === true;
+            $forwarded_proto = !empty($_SERVER['HTTP_X_FORWARDED_PROTO'])
+                ? strtolower(trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_PROTO'])[0]))
+                : '';
+            $is_https = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+                || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
+                || ($trust_proxy && $forwarded_proto === 'https')
+                || ($trust_proxy && !empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
 
-        $protocol = $is_https ? 'https://' : 'http://';
-        $host = $_SERVER['HTTP_HOST'];
+            $protocol = $is_https ? 'https://' : 'http://';
+            $host = $raw_host;
 
-        // 2. Tinh toan duong dan thu muc con (subfolder) tu SCRIPT_NAME
-        $raw_script = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '/index.php';
-        $script_dir = str_replace('\\', '/', dirname($raw_script));
-        
-        // Loai bo cac thu muc he thong neu file dang chay nam trong wp-admin hoac wp-content
-        $clean_dir = preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', $script_dir);
-        $clean_dir = trim($clean_dir, '/');
-        $site_path = ($clean_dir === '' || $clean_dir === '.') ? '' : '/' . $clean_dir;
+            // 3. Tinh toan duong dan thu muc con (subfolder) tu SCRIPT_NAME
+            $raw_script = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '/index.php';
+            $script_dir = str_replace('\\', '/', dirname($raw_script));
 
-        // 3. Hop nhat thanh Base URL day du
-        $dynamic_site_url = rtrim($protocol . $host . $site_path, '/');
+            // Loai bo cac thu muc he thong neu file dang chay nam trong wp-admin hoac wp-content
+            $clean_dir = preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', $script_dir);
+            $clean_dir = trim($clean_dir, '/');
+            $site_path = ($clean_dir === '' || $clean_dir === '.') ? '' : '/' . $clean_dir;
 
-        // 4. Khai bao hang so neu chua co
-        if (!defined('WP_HOME')) {
-            define('WP_HOME', $dynamic_site_url);
-        }
-        if (!defined('WP_SITEURL')) {
-            define('WP_SITEURL', $dynamic_site_url);
+            // 4. Hop nhat thanh Base URL day du
+            $dynamic_site_url = rtrim($protocol . $host . $site_path, '/');
+
+            // 5. Khai bao hang so neu chua co
+            if (!defined('WP_HOME')) {
+                define('WP_HOME', $dynamic_site_url);
+            }
+            if (!defined('WP_SITEURL')) {
+                define('WP_SITEURL', $dynamic_site_url);
+            }
         }
     }
 }

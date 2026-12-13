@@ -14,102 +14,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { detectActiveWordPress } from './lib/wp-detect.mjs';
 
 /**
  * Normalizes relative file paths to forward slashes.
  */
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
-}
-
-import { findBinary } from './lib/find-binary.mjs';
-
-/**
- * Attempts to locate a working PHP binary.
- */
-function findPhpBinary() {
-  return findBinary('php');
-}
-
-/**
- * Automatically inspects wp-config.php and queries wp_options for active plugins and theme.
- * Returns { activePlugins: string[], activeTheme: string | null } on success, or fallback on error.
- */
-function detectActiveWordPress(projectPath) {
-  const fallback = { activePlugins: [], activeTheme: null };
-  const wpConfigPath = path.join(projectPath, 'wp-config.php');
-
-  if (!fs.existsSync(wpConfigPath)) {
-    return fallback;
-  }
-
-  try {
-    const configContent = fs.readFileSync(wpConfigPath, 'utf8');
-    const dbNameMatch = configContent.match(/define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const dbUserMatch = configContent.match(/define\s*\(\s*['"]DB_USER['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const dbPassMatch = configContent.match(/define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"]([^'"]*)['"]\s*\)/i);
-    const dbHostMatch = configContent.match(/define\s*\(\s*['"]DB_HOST['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const prefixMatch = configContent.match(/\$table_prefix\s*=\s*['"]([^'"]+)['"]/i);
-
-    if (!dbNameMatch || !dbUserMatch || !dbHostMatch) {
-      return fallback;
-    }
-
-    const dbName = dbNameMatch[1];
-    const dbUser = dbUserMatch[1];
-    const dbPass = dbPassMatch ? dbPassMatch[1] : '';
-    const dbHost = dbHostMatch[1];
-    const tablePrefix = prefixMatch ? prefixMatch[1] : 'wp_';
-
-    const phpBin = findPhpBinary();
-    if (!phpBin) {
-      return fallback;
-    }
-
-    const phpScript = `<?php
-try {
-  $rawHost = '${dbHost.replace(/'/g, "\\'")}';
-  $port = 3306;
-  if (strpos($rawHost, ':') !== false) {
-    list($rawHost, $port) = explode(':', $rawHost, 2);
-  }
-  $dsn = "mysql:host={$rawHost};port={$port};dbname=${dbName.replace(/'/g, "\\'")};charset=utf8mb4";
-  $pdo = new PDO($dsn, '${dbUser.replace(/'/g, "\\'")}', '${dbPass.replace(/'/g, "\\'")}', [
-    PDO::ATTR_TIMEOUT => 2,
-    PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT
-  ]);
-  $stmt = $pdo->query("SELECT option_name, option_value FROM ${tablePrefix}options WHERE option_name IN ('active_plugins', 'stylesheet', 'template')");
-  if (!$stmt) exit(1);
-  $data = ['active_plugins' => [], 'active_theme' => null];
-  while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-    if ($row['option_name'] === 'active_plugins') {
-      $val = @unserialize($row['option_value']);
-      if (is_array($val)) {
-        $data['active_plugins'] = array_values($val);
-      }
-    } elseif ($row['option_name'] === 'stylesheet' && !empty($row['option_value'])) {
-      $data['active_theme'] = $row['option_value'];
-    } elseif ($row['option_name'] === 'template' && empty($data['active_theme'])) {
-      $data['active_theme'] = $row['option_value'];
-    }
-  }
-  echo json_encode($data);
-} catch (Throwable $e) {
-  exit(1);
-}
-`;
-
-    const stdout = execFileSync(phpBin, [], { input: phpScript, timeout: 3000, encoding: 'utf8' });
-    const parsed = JSON.parse(stdout.trim());
-    return {
-      activePlugins: Array.isArray(parsed.active_plugins) ? parsed.active_plugins : [],
-      activeTheme: parsed.active_theme || null
-    };
-  } catch {
-    return fallback;
-  }
 }
 
 /**
@@ -302,14 +214,33 @@ export async function cleanProject(projectPath, options = {}) {
       // Ignore
     }
 
+    // Detect parent theme from active child theme's style.css Template header
+    let activeParentTheme = null;
+    if (activeTheme) {
+      const activeStylePath = path.join(themesDir, activeTheme, 'style.css');
+      if (fs.existsSync(activeStylePath)) {
+        try {
+          const styleContent = fs.readFileSync(activeStylePath, 'utf8');
+          const tplMatch = styleContent.match(/Template:\s*([^\r\n]+)/i);
+          if (tplMatch) {
+            activeParentTheme = tplMatch[1].trim().toLowerCase();
+          }
+        } catch {
+          // Ignore unreadable style.css
+        }
+      }
+    }
+
     for (const entry of themeEntries) {
       if (!entry.isDirectory()) continue;
       const themeName = entry.name;
+      const themeNameLower = themeName.toLowerCase();
       const isDefaultTheme = /^twenty/i.test(themeName);
 
       const isActiveTheme = activeTheme && (
-        themeName.toLowerCase() === activeTheme.toLowerCase() ||
-        activeTheme.toLowerCase().startsWith(themeName.toLowerCase())
+        themeNameLower === activeTheme.toLowerCase() ||
+        themeNameLower === activeParentTheme ||
+        activeTheme.toLowerCase().startsWith(themeNameLower + '-')
       );
 
       if (isActiveTheme) {

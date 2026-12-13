@@ -52,7 +52,7 @@ Bối cảnh: file `style.css` của child theme từng phình tới hơn 10.800
 
 1. Nếu có file `style.css` được cung cấp — đọc toàn bộ trước, xác định class/section liên quan đã tồn tại chưa.
 2. Backup trước khi sửa (copy file kèm timestamp).
-3. Sửa tại chỗ theo đúng 6 nguyên tắc ở trên.
+3. Sửa tại chỗ theo đúng 8 nguyên tắc ở trên.
 4. Chạy kiểm tra cú pháp CSS (ví dụ stylelint nếu có sẵn) trước khi giao lại cho người dùng để deploy.
 5. Nhắc người dùng test qua các viewport trước khi đẩy lên site live — đừng tự ý xác nhận "đã xong" nếu chưa test.
 6. Không tự động chạy loạt refactor giảm dòng / bỏ `!important` hàng loạt trừ khi người dùng yêu cầu rõ — đây là việc thuộc giai đoạn 2 (post-stabilization), làm riêng, từng phần nhỏ, có test sau mỗi phần.

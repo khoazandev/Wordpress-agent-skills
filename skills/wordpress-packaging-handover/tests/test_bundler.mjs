@@ -7,7 +7,6 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync } from 'node:child_process';
 import { bundleProject } from '../scripts/bundler.mjs';
 
 console.log('=== RUNNING BUNDLER TEST SUITE ===\n');
@@ -127,9 +126,9 @@ $table_prefix = 'wp_';
   fs.writeFileSync(path.join(childThemeDir, 'temp.bak'), 'child backup', 'utf8');
 
   // 4. Plugins: active custom plugin & inactive plugin
-  const activePluginDir = path.join(tempDir, 'wp-content', 'plugins', 'banh-su-woo-fillings');
+  const activePluginDir = path.join(tempDir, 'wp-content', 'plugins', 'acme-custom-plugin');
   fs.mkdirSync(activePluginDir, { recursive: true });
-  fs.writeFileSync(path.join(activePluginDir, 'banh-su-woo-fillings.php'), '<?php\n/*\nPlugin Name: Bánh Su Woo Fillings\nVersion: 1.0\n*/', 'utf8');
+  fs.writeFileSync(path.join(activePluginDir, 'acme-custom-plugin.php'), '<?php\n/*\nPlugin Name: Acme Custom Plugin\nVersion: 1.0\n*/', 'utf8');
 
   const inactivePluginDir = path.join(tempDir, 'wp-content', 'plugins', 'inactive-plugin');
   fs.mkdirSync(inactivePluginDir, { recursive: true });
@@ -172,7 +171,8 @@ async function runSuite() {
     const result = await bundleProject(projectDir, internalOutputDir, {
       projectName,
       parentThemeMode: 'bundle',
-      activePlugins: ['banh-su-woo-fillings/banh-su-woo-fillings.php'],
+      activePlugins: ['acme-custom-plugin/acme-custom-plugin.php'],
+      customPlugins: ['acme-custom-plugin'],
       onStaged: (stagingDir) => {
         if (fs.existsSync(stagingDir)) {
           stagedDetectedDuringRun = true;
@@ -217,11 +217,11 @@ async function runSuite() {
     assert.ok(fs.existsSync(path.join(themesDir, 'flatsome', 'style.css')), 'themes/flatsome/style.css must exist');
     assert.ok(fs.existsSync(path.join(themesDir, 'flatsome-child', 'style.css')), 'themes/flatsome-child/style.css must exist');
 
-    // 6. Verify custom plugin banh-su-woo-fillings.zip exists
-    const pluginZip = path.join(internalOutputDir, 'banh-su-woo-fillings.zip');
-    assert.ok(fs.existsSync(pluginZip), 'banh-su-woo-fillings.zip must exist in outputPackageDir');
+    // 6. Verify custom plugin acme-custom-plugin.zip exists
+    const pluginZip = path.join(internalOutputDir, 'acme-custom-plugin.zip');
+    assert.ok(fs.existsSync(pluginZip), 'acme-custom-plugin.zip must exist in outputPackageDir');
     const pluginEntries = getZipEntries(pluginZip);
-    assert.ok(pluginEntries.some(e => e.includes('banh-su-woo-fillings/banh-su-woo-fillings.php')), 'plugin zip must contain plugin file');
+    assert.ok(pluginEntries.some(e => e.includes('acme-custom-plugin/acme-custom-plugin.php')), 'plugin zip must contain plugin file');
 
     // 7. Verify full website zips: [Project]_Full_Website.zip and [Project].zip
     const fullWebsiteZip = path.join(internalOutputDir, `${projectName}_Full_Website.zip`);
@@ -271,8 +271,15 @@ async function runSuite() {
 
     const result = await bundleProject(projectDir, internalOutputDir, {
       parentThemeMode: 'external-license',
-      activePlugins: ['banh-su-woo-fillings']
+      activePlugins: ['acme-custom-plugin']
     });
+
+    // Without options.customPlugins, plugins are not auto-packaged as standalone zips
+    assert.strictEqual(
+      fs.existsSync(path.join(internalOutputDir, 'acme-custom-plugin.zip')),
+      false,
+      'acme-custom-plugin.zip must NOT be auto-packaged when customPlugins option is not provided'
+    );
 
     // 1. flatsome.zip must NOT exist
     const flatsomeZip = path.join(internalOutputDir, 'flatsome.zip');
@@ -360,6 +367,11 @@ async function runSuite() {
     assert.strictEqual(hierarchy2.childTheme, 'woodmart-child');
     assert.strictEqual(hierarchy2.parentTheme, 'parent-woodmart');
 
+    // Standalone activeThemeOption must NOT be overwritten by another child theme in themes/
+    const hierarchy3 = (await import('../scripts/bundler.mjs')).detectThemeHierarchy(tempDir, 'parent-woodmart');
+    assert.strictEqual(hierarchy3.childTheme, 'parent-woodmart');
+    assert.strictEqual(hierarchy3.parentTheme, null);
+
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -413,18 +425,59 @@ async function runSuite() {
     
     assert.deepStrictEqual(runnerCalled, ['tar', 'my-zip-bin'], 'Must try tar, then fallback to zip when magic bytes fail');
     
-    // Test exception when all fail
+    // Test exception when all fail & verify PowerShell fallback uses argv array + -EncodedCommand (no shell string)
     runnerCalled = [];
+    let capturedPsCall = null;
     fs.rmSync(zipOut, { force: true });
     assert.throws(() => {
       createZipArchive(zipOut, tempDir, 'sub', {
         runner: (bin) => { runnerCalled.push(bin); fs.writeFileSync(zipOut, 'BAD'); },
-        psRunner: () => { runnerCalled.push('ps'); fs.writeFileSync(zipOut, 'BAD'); },
+        psRunner: (bin, args, opts) => {
+          runnerCalled.push('ps');
+          capturedPsCall = { bin, args, opts };
+          fs.writeFileSync(zipOut, 'BAD');
+        },
         findBinary: mockFindBinary,
         fs
       });
     }, /could not create a ZIP archive/);
     assert.deepStrictEqual(runnerCalled, ['tar', 'my-zip-bin', 'ps'], 'Must try all three methods');
+    assert.ok(capturedPsCall, 'psRunner must have been called');
+    assert.strictEqual(capturedPsCall.bin, 'powershell', 'PowerShell fallback must pass binary name as first arg');
+    assert.ok(Array.isArray(capturedPsCall.args), 'PowerShell fallback must pass argv array, not shell string');
+    assert.ok(capturedPsCall.args.includes('-EncodedCommand'), 'PowerShell fallback must use -EncodedCommand');
+    const encIdx = capturedPsCall.args.indexOf('-EncodedCommand');
+    const decodedScript = Buffer.from(capturedPsCall.args[encIdx + 1], 'base64').toString('utf16le');
+    assert.ok(decodedScript.includes('ConvertFrom-Json $env:WAS_ZIP_ITEMS'), 'Encoded script must read items from env JSON');
+    assert.ok(decodedScript.includes('-LiteralPath'), 'Encoded script must use -LiteralPath');
+    assert.ok(!decodedScript.includes(tempDir), 'Encoded script must NOT interpolate filesystem paths');
+    assert.deepStrictEqual(JSON.parse(capturedPsCall.opts.env.WAS_ZIP_ITEMS), [path.join(tempDir, 'sub')]);
+    assert.strictEqual(capturedPsCall.opts.env.WAS_ZIP_DEST, path.resolve(zipOut));
+
+    // Verify bundler.mjs source has no execSync or shell string PowerShell invocation
+    const bundlerSrc = fs.readFileSync(new URL('../scripts/bundler.mjs', import.meta.url), 'utf8');
+    assert.ok(!bundlerSrc.includes('execSync'), 'bundler.mjs must not reference execSync');
+    assert.ok(!bundlerSrc.includes('powershell -NoProfile'), 'bundler.mjs must not construct PowerShell shell command strings');
+
+    // On Windows, verify real PowerShell -EncodedCommand fallback archives paths with quotes, $, brackets, and spaces
+    if (process.platform === 'win32') {
+      const trickyName = "a'b$c[1] d.txt";
+      fs.writeFileSync(path.join(tempDir, trickyName), 'tricky payload', 'utf8');
+      const psZipOut = path.join(tempDir, "out'zip [1].zip");
+      const { execFileSync } = await import('node:child_process');
+      createZipArchive(psZipOut, tempDir, [trickyName, 'sub'], {
+        runner: (bin, args, opts) => {
+          if (bin === 'powershell') return execFileSync(bin, args, opts);
+          throw new Error('force powershell fallback');
+        },
+        findBinary: () => null,
+        fs
+      });
+      assert.ok(fs.existsSync(psZipOut), 'PowerShell fallback must create zip for tricky filenames');
+      const psEntries = getZipEntries(psZipOut);
+      assert.ok(psEntries.some(e => e.includes(trickyName)), `PowerShell zip must contain ${trickyName}, got: ${JSON.stringify(psEntries)}`);
+      assert.ok(psEntries.some(e => e.includes('test.txt')), 'PowerShell zip must contain sub/test.txt');
+    }
 
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
@@ -439,22 +492,27 @@ async function runSuite() {
     fs.writeFileSync(path.join(extraPluginDir, 'addon.php'), '<?php // addon');
 
     const result = await bundleProject(projectDir, internalOutputDir, {
-      projectName: 'BanhSuShop',
+      projectName: 'AcmeShop',
       parentThemeMode: 'bundle',
-      activePlugins: ['my-custom-addon/addon.php', 'banh-su-woo-fillings/banh-su-woo-fillings.php'],
+      activePlugins: ['my-custom-addon/addon.php', 'acme-custom-plugin/acme-custom-plugin.php'],
       customPlugins: ['my-custom-addon']
     });
 
-    const expectedFullZip = path.join(internalOutputDir, 'BanhSuShop_Full_Website.zip');
-    const expectedShortZip = path.join(internalOutputDir, 'BanhSuShop.zip');
+    const expectedFullZip = path.join(internalOutputDir, 'AcmeShop_Full_Website.zip');
+    const expectedShortZip = path.join(internalOutputDir, 'AcmeShop.zip');
     const expectedAddonZip = path.join(internalOutputDir, 'my-custom-addon.zip');
 
-    assert.ok(fs.existsSync(expectedFullZip), 'BanhSuShop_Full_Website.zip must exist');
-    assert.ok(fs.existsSync(expectedShortZip), 'BanhSuShop.zip must exist');
+    assert.ok(fs.existsSync(expectedFullZip), 'AcmeShop_Full_Website.zip must exist');
+    assert.ok(fs.existsSync(expectedShortZip), 'AcmeShop.zip must exist');
     assert.ok(fs.existsSync(expectedAddonZip), 'my-custom-addon.zip must exist');
+    assert.strictEqual(
+      fs.existsSync(path.join(internalOutputDir, 'acme-custom-plugin.zip')),
+      false,
+      'Unlisted plugin must NOT be packaged as standalone custom plugin zip'
+    );
 
-    assert.ok(result.packages.some(p => p.name === 'BanhSuShop_Full_Website.zip'));
-    assert.ok(result.packages.some(p => p.name === 'BanhSuShop.zip'));
+    assert.ok(result.packages.some(p => p.name === 'AcmeShop_Full_Website.zip'));
+    assert.ok(result.packages.some(p => p.name === 'AcmeShop.zip'));
     assert.ok(result.packages.some(p => p.name === 'my-custom-addon.zip'));
 
     fs.rmSync(projectDir, { recursive: true, force: true });

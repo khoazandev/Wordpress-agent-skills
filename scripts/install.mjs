@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveInstallTargets, pluginInstallPaths } from './lib/targets.mjs';
-import { atomicInstallSkill, createBackup, readMarker, cleanLeftoverStaging } from './lib/fs-utils.mjs';
+import { atomicInstallSkill, readMarker, cleanLeftoverStaging } from './lib/fs-utils.mjs';
 
 const HELP_TEXT = `Usage:
 node scripts/install.mjs [options]
@@ -46,7 +46,17 @@ function isClaudePluginInstalled(claudePluginsDir, fsImpl) {
   if (fsImpl.existsSync(installedJsonPath)) {
     try {
       const data = JSON.parse(fsImpl.readFileSync(installedJsonPath, 'utf8'));
-      const keys = Array.isArray(data) ? data.map(item => item.name || '') : Object.keys(data);
+      const keys = [];
+      if (Array.isArray(data)) {
+        for (const item of data) {
+          if (item && typeof item.name === 'string') keys.push(item.name);
+        }
+      } else if (data && typeof data === 'object') {
+        keys.push(...Object.keys(data));
+        if (data.plugins && typeof data.plugins === 'object' && !Array.isArray(data.plugins)) {
+          keys.push(...Object.keys(data.plugins));
+        }
+      }
       for (const key of keys) {
         if (key === 'wordpress-agent-skills' || key.startsWith('wordpress-agent-skills@')) {
           return true;
@@ -86,7 +96,6 @@ export async function main(argv, deps = {}) {
   const stderr = deps.stderr || ((msg) => process.stderr.write(msg + '\n'));
   const fsImpl = deps.fsImpl || fs;
   const now = deps.now || new Date();
-  const cwd = deps.cwd || process.cwd();
 
   const args = {
     agents: null,
@@ -103,13 +112,25 @@ export async function main(argv, deps = {}) {
       stdout(HELP_TEXT);
       return 0;
     } else if (arg.startsWith('--agents=')) {
-      args.agents = arg.split('=')[1];
+      args.agents = arg.slice('--agents='.length);
+      if (!args.agents.trim()) {
+        stderr('Option --agents requires a non-empty value');
+        return 1;
+      }
     } else if (arg.startsWith('--project=')) {
-      args.project = arg.split('=')[1];
+      args.project = arg.slice('--project='.length);
+      if (!args.project.trim()) {
+        stderr('Option --project requires a non-empty path');
+        return 1;
+      }
     } else if (arg === '--project' && i + 1 < argv.length && !argv[i+1].startsWith('--')) {
       args.project = argv[++i];
     } else if (arg.startsWith('--skills=')) {
-      args.skills = arg.split('=')[1];
+      args.skills = arg.slice('--skills='.length);
+      if (!args.skills.trim()) {
+        stderr('Option --skills requires a non-empty value');
+        return 1;
+      }
     } else if (arg === '--dry-run') {
       args.dryRun = true;
     } else if (arg === '--uninstall') {
@@ -300,7 +321,7 @@ export async function main(argv, deps = {}) {
   return 0;
 }
 
-if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2)).then(code => process.exitCode = code).catch(err => {
     console.error(err.message);
     if (process.env.WAS_DEBUG === '1') console.error(err.stack);

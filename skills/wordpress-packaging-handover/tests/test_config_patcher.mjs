@@ -7,8 +7,9 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { patchConfig, hasDynamicUrl, generateSalt } from '../scripts/config_patcher.mjs';
+import { findBinary } from '../scripts/lib/find-binary.mjs';
 
 console.log('=== RUNNING CONFIG PATCHER TEST SUITE ===\n');
 
@@ -30,8 +31,6 @@ async function runAsyncTest(testName, fn) {
   }
 }
 
-import { findBinary } from '../scripts/lib/find-binary.mjs';
-import { execFileSync } from 'node:child_process';
 const PHP_CLI = findBinary('php');
 
 const SALT_KEYS = [
@@ -165,6 +164,8 @@ await runAsyncTest('Test 1: Inject Dynamic URL snippet into wp-config.php and wp
     assert(patchedConfig1.includes('WP_HOME'), 'wp-config.php must contain WP_HOME');
     assert(patchedConfig1.includes('WP_SITEURL'), 'wp-config.php must contain WP_SITEURL');
     assert(patchedConfig1.includes('HTTP_HOST'), 'wp-config.php must contain HTTP_HOST');
+    assert(patchedConfig1.includes("preg_match('/^[a-z0-9.-]+(:\\d+)?$/i'"), 'dynamic snippet must validate HTTP_HOST with strict regex');
+    assert(patchedConfig1.includes('WP_TRUST_PROXY_HEADERS'), 'dynamic snippet must gate X-Forwarded-Proto behind WP_TRUST_PROXY_HEADERS');
 
     // Count occurrences of WP_HOME definitions in wp-config.php
     const countHome1 = (patchedConfig1.match(/define\(\s*['"]WP_HOME['"]/g) || []).length;

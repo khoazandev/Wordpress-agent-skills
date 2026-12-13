@@ -121,8 +121,68 @@ test('validateRepository history check in temp repo', async () => {
   }
 });
 
+test('validateRepository detects root plugin.json version mismatch (V4)', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'v4-root-plugin-'));
+  try {
+    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0' }), 'utf8');
+    fs.writeFileSync(path.join(tmpRepo, 'plugin.json'), JSON.stringify({ name: 'demo', version: '0.9.0' }), 'utf8');
+    const res = await validateRepository({ rootDir: tmpRepo, suppressNoDenylistWarning: true });
+    assert.ok(res.errors.some(e => e.rule === 'V4' && e.file === 'plugin.json'), 'Expected V4 error for root plugin.json');
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
 test('validateRepository verifies real repo root with 0 errors', async () => {
   const rootDir = path.resolve(__dirname, '..');
   const result = await validateRepository({ rootDir, suppressNoDenylistWarning: true });
   assert.strictEqual(result.errors.length, 0, `Real repo root should have 0 errors, got: ${JSON.stringify(result.errors)}`);
+});
+
+test('package.json is marked private and README npx commands use github: prefix', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  assert.strictEqual(pkg.private, true, 'package.json must set "private": true');
+
+  for (const readme of ['README.md', 'README.vi.md']) {
+    const text = fs.readFileSync(path.join(rootDir, readme), 'utf8');
+    const matches = [...text.matchAll(/\bnpx\s+([^\s`]+)/g)];
+    assert.ok(matches.length > 0, `${readme} should document npx usage`);
+    for (const m of matches) {
+      assert.ok(
+        m[1].startsWith('github:'),
+        `${readme} has npx command without github: prefix: ${m[0]}`
+      );
+    }
+  }
+});
+
+test('GitHub Actions workflows pin full 40-char commit SHAs and set permissions contents: read', () => {
+  const workflowsDir = path.resolve(__dirname, '..', '.github', 'workflows');
+  const files = fs.readdirSync(workflowsDir).filter(f => /\.(yml|yaml)$/i.test(f));
+  assert.ok(files.length > 0, 'Expected at least one GitHub Actions workflow');
+
+  for (const file of files) {
+    const content = fs.readFileSync(path.join(workflowsDir, file), 'utf8');
+    assert.match(
+      content,
+      /^permissions:\s*\r?\n\s+contents:\s*read\b/m,
+      `${file} must declare top-level permissions: contents: read`
+    );
+    assert.doesNotMatch(
+      content,
+      /^\s+\w+:\s*write\b/m,
+      `${file} must not grant write permissions`
+    );
+
+    const usesMatches = [...content.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)];
+    assert.ok(usesMatches.length > 0, `${file} should contain at least one action uses: entry`);
+    for (const m of usesMatches) {
+      assert.match(
+        m[1],
+        /^[^@\s]+@[0-9a-f]{40}$/,
+        `${file} action is not pinned to a 40-char commit SHA: ${m[1]}`
+      );
+    }
+  }
 });

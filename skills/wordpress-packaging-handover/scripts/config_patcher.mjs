@@ -47,27 +47,34 @@ export function getDynamicSnippet() {
  */
 if (!defined('WP_HOME') || !defined('WP_SITEURL')) {
     if (php_sapi_name() !== 'cli' && isset($_SERVER['HTTP_HOST'])) {
-        $is_https = (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) !== 'off')
-            || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
-            || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https')
-            || (!empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower($_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
+        $raw_host = trim((string)$_SERVER['HTTP_HOST']);
+        if (preg_match('/^[a-z0-9.-]+(:\\d+)?$/i', $raw_host)) {
+            $trust_proxy = defined('WP_TRUST_PROXY_HEADERS') && WP_TRUST_PROXY_HEADERS === true;
+            $forwarded_proto = !empty($_SERVER['HTTP_X_FORWARDED_PROTO'])
+                ? strtolower(trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_PROTO'])[0]))
+                : '';
+            $is_https = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+                || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
+                || ($trust_proxy && $forwarded_proto === 'https')
+                || ($trust_proxy && !empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
 
-        $protocol = $is_https ? 'https://' : 'http://';
-        $host = $_SERVER['HTTP_HOST'];
+            $protocol = $is_https ? 'https://' : 'http://';
+            $host = $raw_host;
 
-        $raw_script = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '/index.php';
-        $script_dir = str_replace('\\\\', '/', dirname($raw_script));
-        $clean_dir = preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', $script_dir);
-        $clean_dir = trim($clean_dir, '/');
-        $site_path = ($clean_dir === '' || $clean_dir === '.') ? '' : '/' . $clean_dir;
+            $raw_script = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '/index.php';
+            $script_dir = str_replace('\\\\', '/', dirname($raw_script));
+            $clean_dir = preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', $script_dir);
+            $clean_dir = trim($clean_dir, '/');
+            $site_path = ($clean_dir === '' || $clean_dir === '.') ? '' : '/' . $clean_dir;
 
-        $dynamic_site_url = rtrim($protocol . $host . $site_path, '/');
+            $dynamic_site_url = rtrim($protocol . $host . $site_path, '/');
 
-        if (!defined('WP_HOME')) {
-            define('WP_HOME', $dynamic_site_url);
-        }
-        if (!defined('WP_SITEURL')) {
-            define('WP_SITEURL', $dynamic_site_url);
+            if (!defined('WP_HOME')) {
+                define('WP_HOME', $dynamic_site_url);
+            }
+            if (!defined('WP_SITEURL')) {
+                define('WP_SITEURL', $dynamic_site_url);
+            }
         }
     }
 }`;
@@ -190,9 +197,10 @@ export function regenerateSaltsInContent(content) {
 
   for (const key of SALT_KEYS) {
     const newSalt = generateSalt(64);
-    const regex = new RegExp(`(define\\s*\\(\\s*['"]${key}['"]\\s*,\\s*)(?:'[^']*'|"[^"]*")(\\s*\\);)`, 'g');
+    const regex = new RegExp(`(define\\s*\\(\\s*['"]${key}['"]\\s*,\\s*)(?:'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*")(\\s*\\);)`, 'g');
     if (regex.test(updated)) {
-      updated = updated.replace(regex, `$1'${newSalt}'$2`);
+      regex.lastIndex = 0;
+      updated = updated.replace(regex, (_, prefix, suffix) => `${prefix}'${newSalt}'${suffix}`);
       anyReplaced = true;
     }
   }
@@ -221,7 +229,7 @@ export function standardizeHtaccessFile(projectPath) {
   let updated = original;
 
   if (/# BEGIN WordPress[\s\S]*?# END WordPress/.test(updated)) {
-    updated = updated.replace(/# BEGIN WordPress[\s\S]*?# END WordPress/, standardTemplate);
+    updated = updated.replace(/# BEGIN WordPress[\s\S]*?# END WordPress/, () => standardTemplate);
   } else {
     const beforeRewrite = updated;
     updated = updated.replace(/RewriteBase\s+\/[^\s\/]+\//g, 'RewriteBase /');
@@ -334,7 +342,7 @@ export async function patchConfig(projectPath, options = {}) {
 }
 
 // CLI execution support
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const targetDir = process.argv[2] || process.cwd();
   const doRegen = process.argv.includes('--regenerate-salts');
 

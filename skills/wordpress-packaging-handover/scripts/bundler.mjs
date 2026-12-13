@@ -8,7 +8,7 @@
  * 3. Đóng gói đa tầng:
  *    - Theme cha (`[parent].zip`), Theme con (`[child].zip`), thư mục `themes/` mở sẵn.
  *    - Hỗ trợ chế độ `--parent-theme-mode=bundle` và `--parent-theme-mode=external-license` (sinh LICENSE_NOTICE.txt).
- *    - Nén riêng plugin tùy biến (custom plugins, ví dụ `banh-su-woo-fillings.zip`).
+ *    - Nén riêng plugin tùy biến (custom plugins chỉ định qua `options.customPlugins` / `--custom-plugins`, ví dụ `acme-custom-plugin.zip`).
  *    - Nén trọn bộ website thành `[Project]_Full_Website.zip` và `[Project].zip`.
  * 4. Dọn dẹp hoàn toàn thư mục staging tạm sau khi hoàn tất.
  * 5. Sử dụng native `tar -a -c -f` với fallback PowerShell `Compress-Archive`.
@@ -16,100 +16,15 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { findBinary } from './lib/find-binary.mjs';
+import { detectActiveWordPress } from './lib/wp-detect.mjs';
 
 /**
  * Normalizes relative file paths to forward slashes.
  */
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
-}
-
-import { findBinary } from './lib/find-binary.mjs';
-
-/**
- * Attempts to locate a working PHP binary for DB detection fallback.
- */
-function findPhpBinary() {
-  return findBinary('php');
-}
-
-/**
- * Detects active plugins and theme from WordPress database if available.
- */
-function detectActiveWordPress(projectPath) {
-  const fallback = { activePlugins: [], activeTheme: null };
-  const wpConfigPath = path.join(projectPath, 'wp-config.php');
-
-  if (!fs.existsSync(wpConfigPath)) {
-    return fallback;
-  }
-
-  try {
-    const configContent = fs.readFileSync(wpConfigPath, 'utf8');
-    const dbNameMatch = configContent.match(/define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const dbUserMatch = configContent.match(/define\s*\(\s*['"]DB_USER['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const dbPassMatch = configContent.match(/define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"]([^'"]*)['"]\s*\)/i);
-    const dbHostMatch = configContent.match(/define\s*\(\s*['"]DB_HOST['"]\s*,\s*['"]([^'"]+)['"]\s*\)/i);
-    const prefixMatch = configContent.match(/\$table_prefix\s*=\s*['"]([^'"]+)['"]/i);
-
-    if (!dbNameMatch || !dbUserMatch || !dbHostMatch) {
-      return fallback;
-    }
-
-    const dbName = dbNameMatch[1];
-    const dbUser = dbUserMatch[1];
-    const dbPass = dbPassMatch ? dbPassMatch[1] : '';
-    const dbHost = dbHostMatch[1];
-    const tablePrefix = prefixMatch ? prefixMatch[1] : 'wp_';
-
-    const phpBin = findPhpBinary();
-    if (!phpBin) {
-      return fallback;
-    }
-
-    const phpScript = `<?php
-try {
-  $rawHost = '${dbHost.replace(/'/g, "\\'")}';
-  $port = 3306;
-  if (strpos($rawHost, ':') !== false) {
-    list($rawHost, $port) = explode(':', $rawHost, 2);
-  }
-  $dsn = "mysql:host={$rawHost};port={$port};dbname=${dbName.replace(/'/g, "\\'")};charset=utf8mb4";
-  $pdo = new PDO($dsn, '${dbUser.replace(/'/g, "\\'")}', '${dbPass.replace(/'/g, "\\'")}', [
-    PDO::ATTR_TIMEOUT => 2,
-    PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT
-  ]);
-  $stmt = $pdo->query("SELECT option_name, option_value FROM ${tablePrefix}options WHERE option_name IN ('active_plugins', 'stylesheet', 'template')");
-  if (!$stmt) exit(1);
-  $data = ['active_plugins' => [], 'active_theme' => null];
-  while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-    if ($row['option_name'] === 'active_plugins') {
-      $val = @unserialize($row['option_value']);
-      if (is_array($val)) {
-        $data['active_plugins'] = array_values($val);
-      }
-    } elseif ($row['option_name'] === 'stylesheet' && !empty($row['option_value'])) {
-      $data['active_theme'] = $row['option_value'];
-    } elseif ($row['option_name'] === 'template' && empty($data['active_theme'])) {
-      $data['active_theme'] = $row['option_value'];
-    }
-  }
-  echo json_encode($data);
-} catch (Throwable $e) {
-  exit(1);
-}
-`;
-
-    const stdout = execFileSync(phpBin, [], { input: phpScript, timeout: 3000, encoding: 'utf8' });
-    const parsed = JSON.parse(stdout.trim());
-    return {
-      activePlugins: Array.isArray(parsed.active_plugins) ? parsed.active_plugins : [],
-      activeTheme: parsed.active_theme || null
-    };
-  } catch {
-    return fallback;
-  }
 }
 
 /**
@@ -155,7 +70,7 @@ export function calculateDirSize(itemPath) {
  */
 export function createZipArchive(zipPath, cwd, entries, options = {}) {
   const runner = options.runner || execFileSync;
-  const psRunner = options.psRunner || execSync;
+  const psRunner = options.psRunner;
   const fsOp = options.fs || fs;
   const findBin = options.findBinary || findBinary;
 
@@ -186,10 +101,17 @@ export function createZipArchive(zipPath, cwd, entries, options = {}) {
     }
   };
 
-  // 1. Try native tar (bsdtar on Windows 10/11)
+  // 1. Try native tar (prefer Windows built-in bsdtar over Git GNU tar on PATH)
   try {
+    let tarBin = 'tar';
+    if (!options.runner && process.platform === 'win32') {
+      const winBsdtar = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+      if (fsOp.existsSync(winBsdtar)) {
+        tarBin = winBsdtar;
+      }
+    }
     const tarArgs = ['-a', '-c', '-f', normalizedZip, '-C', normalizedCwd, ...entryList];
-    runner('tar', tarArgs, { stdio: 'pipe' });
+    runner(tarBin, tarArgs, { stdio: 'pipe' });
     if (fsOp.existsSync(normalizedZip)) {
       if (checkMagic(normalizedZip)) return normalizedZip;
       fsOp.unlinkSync(normalizedZip); // GNU tar plain tar fallback
@@ -213,13 +135,21 @@ export function createZipArchive(zipPath, cwd, entries, options = {}) {
     // Zip failed
   }
 
-  // 3. PowerShell Compress-Archive fallback
+  // 3. PowerShell Compress-Archive fallback (argv array + -EncodedCommand, zero shell string interpolation)
   try {
-    const psItems = entryList
-      .map(entry => `'${path.join(normalizedCwd, entry).replace(/'/g, "''")}'`)
-      .join(', ');
-    const psScript = `Compress-Archive -Path ${psItems} -DestinationPath '${normalizedZip.replace(/'/g, "''")}' -Force`;
-    psRunner(`powershell -NoProfile -NonInteractive -Command "${psScript}"`, { stdio: 'pipe' });
+    const psPaths = entryList.map(entry => path.join(normalizedCwd, entry));
+    const psScript = "$ProgressPreference = 'SilentlyContinue'; $items = ConvertFrom-Json $env:WAS_ZIP_ITEMS; Compress-Archive -LiteralPath @($items) -DestinationPath $env:WAS_ZIP_DEST -Force";
+    const encodedCommand = Buffer.from(psScript, 'utf16le').toString('base64');
+    const psArgs = ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand];
+    const psExec = psRunner || runner;
+    psExec('powershell', psArgs, {
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        WAS_ZIP_ITEMS: JSON.stringify(psPaths),
+        WAS_ZIP_DEST: normalizedZip
+      }
+    });
 
     if (fsOp.existsSync(normalizedZip)) {
       if (checkMagic(normalizedZip)) return normalizedZip;
@@ -311,7 +241,7 @@ export function detectThemeHierarchy(projectPath, activeThemeOption = null) {
   }
 
   // If not resolved yet, scan all theme directories for a child theme (Template: ...)
-  if (!childTheme || !parentTheme) {
+  if (!childTheme) {
     for (const dir of dirs) {
       const styleCss = path.join(themesDir, dir, 'style.css');
       if (fs.existsSync(styleCss)) {
@@ -670,24 +600,14 @@ va dat vao 'wp-content/themes/${parentTheme}' truoc khi kich hoat child theme.
       });
     }
 
-    // e. Đóng gói Plugin tùy biến (custom plugins)
+    // e. Đóng gói Plugin tùy biến (custom plugins chỉ định qua options.customPlugins)
     if (!options.themesOnly) {
       const customPluginSlugs = new Set();
       if (Array.isArray(options.customPlugins)) {
         for (const p of options.customPlugins) {
-          customPluginSlugs.add(normalizePath(p).split('/')[0]);
-        }
-      }
-
-      // Tự động nhận diện plugin custom nếu có (ví dụ banh-su-woo-fillings)
-      if (fs.existsSync(destPluginsDir)) {
-        const stagedPlugins = fs.readdirSync(destPluginsDir, { withFileTypes: true });
-        for (const sp of stagedPlugins) {
-          if (sp.isDirectory()) {
-            const lowerName = sp.name.toLowerCase();
-            if (lowerName === 'banh-su-woo-fillings' || lowerName.includes('custom') || lowerName.includes('fillings')) {
-              customPluginSlugs.add(sp.name);
-            }
+          const slug = normalizePath(String(p || '').trim()).split('/')[0];
+          if (slug && slug !== '.' && slug !== '..') {
+            customPluginSlugs.add(slug);
           }
         }
       }

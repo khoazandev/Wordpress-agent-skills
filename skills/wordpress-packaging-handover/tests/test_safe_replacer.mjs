@@ -114,6 +114,38 @@ runTest('Test 5: Escaped quotes in SQL dump serialized strings', () => {
   assert.strictEqual(result, expected);
 });
 
+runTest('Test 5b: SQL-escaped serialized string with \\", \\\', \\\\, \\n, inner \\"; and multibyte UTF-8 computes byte length on unescaped value', () => {
+  // Unescaped PHP value:
+  //   Xin chào "Quý khách"; 'O'Reilly' \ thư mục
+  //   http://localhost/demo_site/bánh
+  const unescapedOld = 'Xin chào "Quý khách"; \'test\' \\ thư mục\nhttp://localhost/demo_site/bánh';
+  const unescapedNew = unescapedOld.replaceAll(oldUrl, newUrl);
+  const oldByteLen = Buffer.byteLength(unescapedOld, 'utf8');
+  const newByteLen = Buffer.byteLength(unescapedNew, 'utf8');
+  assert.strictEqual(oldByteLen - newByteLen, 2, 'Byte length delta must match oldUrl (26) - newUrl (24)');
+
+  const sqlEscapedOld = 'Xin chào \\"Quý khách\\"; \\\'test\\\' \\\\ thư mục\\nhttp://localhost/demo_site/bánh';
+  const sqlEscapedNew = 'Xin chào \\"Quý khách\\"; \\\'test\\\' \\\\ thư mục\\nhttp://localhost/new_app/bánh';
+
+  const input = `INSERT INTO wp_options VALUES (1, 'a:1:{s:4:\\"hero\\";s:${oldByteLen}:\\"${sqlEscapedOld}\\";}');`;
+  const expected = `INSERT INTO wp_options VALUES (1, 'a:1:{s:4:\\"hero\\";s:${newByteLen}:\\"${sqlEscapedNew}\\";}');`;
+
+  const result = safeReplaceSerialized(input, oldUrl, newUrl);
+  assert.strictEqual(result, expected);
+});
+
+runTest('Test 5c: SQL-escaped serialized string ending with escaped backslash before closing delimiter', () => {
+  const unescapedOld = `${oldUrl}\\`;
+  const unescapedNew = `${newUrl}\\`;
+  const oldByteLen = Buffer.byteLength(unescapedOld, 'utf8');
+  const newByteLen = Buffer.byteLength(unescapedNew, 'utf8');
+
+  const input = `INSERT INTO wp_options VALUES (1, 's:${oldByteLen}:\\"${oldUrl}\\\\\\";');`;
+  const expected = `INSERT INTO wp_options VALUES (1, 's:${newByteLen}:\\"${newUrl}\\\\\\";');`;
+
+  assert.strictEqual(safeReplaceSerialized(input, oldUrl, newUrl), expected);
+});
+
 // -----------------------------------------------------------------------------
 // Test 6: Flatsome shortcode with quotes in serialized data
 // -----------------------------------------------------------------------------
@@ -160,6 +192,8 @@ runTest('Test 8: Safeguards and edge cases (empty url, null input, non-string, m
   assert.strictEqual(safeReplaceSerialized(null, oldUrl, newUrl), null);
   assert.strictEqual(safeReplaceSerialized(12345, oldUrl, newUrl), 12345);
   assert.strictEqual(safeReplaceSerialized('Hello World', '', newUrl), 'Hello World');
+  assert.strictEqual(safeReplaceSerialized('Hello World', oldUrl, undefined), 'Hello World');
+  assert.strictEqual(safeReplaceSerialized('Hello World', oldUrl, null), 'Hello World');
   assert.strictEqual(safeReplaceSerialized('Hello World', oldUrl, oldUrl), 'Hello World');
   assert.strictEqual(safeReplaceSerialized('Plain text with no target', oldUrl, newUrl), 'Plain text with no target');
   assert.strictEqual(safeReplaceSerialized('Plain URL: http://localhost/demo_site', oldUrl, newUrl), 'Plain URL: http://localhost/new_app');

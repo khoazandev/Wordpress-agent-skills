@@ -97,7 +97,7 @@ export function atomicInstallSkill({ skillName, srcDir, destSkillsRoot, version,
   const marker = {
     package: 'wordpress-agent-skills',
     version: version || '1.0.0',
-    installedAt: new Date().toISOString()
+    installedAt: (now || new Date()).toISOString()
   };
   fsImpl.writeFileSync(path.join(stageDir, '.wordpress-agent-skills.json'), JSON.stringify(marker, null, 2), 'utf8');
 

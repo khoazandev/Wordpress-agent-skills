@@ -149,6 +149,81 @@ async function main() {
     );
   });
 
+  await runAsyncTest('Test 2.2b: Passes DB password via stdin JSON (never argv) and cleans temp PHP script in finally on both success and failure', async () => {
+    const fixtureDir = createTempDir('stdin-pass');
+    const outSql = path.join(fixtureDir, 'mock_out.sql');
+    const secretPass = 'P@ssw0rd_S3cr3t_99!';
+    fs.writeFileSync(
+      path.join(fixtureDir, 'wp-config.php'),
+      `<?php
+define('DB_NAME', 'acme_db');
+define('DB_USER', 'acme_user');
+define('DB_PASSWORD', '${secretPass}');
+define('DB_HOST', '127.0.0.1:3307');
+define('DB_CHARSET', 'utf8mb4');
+$table_prefix = 'wp_';
+`,
+      'utf8'
+    );
+
+    const seenTempScripts = [];
+    let callIdx = 0;
+
+    try {
+      const result = await dumpDatabase(fixtureDir, outSql, {
+        forcePhpFallback: true,
+        purgeTransients: true,
+        phpBin: '/mock/php',
+        runner: (bin, args, opts) => {
+          callIdx++;
+          assert.strictEqual(bin, '/mock/php');
+          assert.strictEqual(args.length, 1, 'PHP runner must only receive temp script path in argv');
+          assert.ok(!args.join(' ').includes(secretPass), 'DB password must NEVER be passed via argv');
+          assert.ok(fs.existsSync(args[0]), 'Temp PHP script must exist while runner executes');
+          seenTempScripts.push(args[0]);
+
+          const cfg = JSON.parse(opts.input);
+          assert.strictEqual(cfg.pass, secretPass, 'DB password must be passed via stdin JSON');
+
+          if (callIdx === 1) return JSON.stringify({ connected: true });
+          if (callIdx === 2) return JSON.stringify({ success: true, transientsDeleted: 3, logsDeleted: 1 });
+          if (callIdx === 3) return JSON.stringify(['wp_options', 'wp_posts']);
+          if (callIdx === 4) {
+            fs.writeFileSync(cfg.outputPath, '-- mock dump\n', 'utf8');
+            return JSON.stringify({ success: true, tableCount: 2, sizeBytes: 13 });
+          }
+          throw new Error(`Unexpected call #${callIdx}`);
+        }
+      });
+
+      assert.strictEqual(result.method, 'php_fallback');
+      assert.strictEqual(result.tableCount, 2);
+      assert.strictEqual(result.transientsPurged.transientsDeleted, 3);
+      assert.strictEqual(seenTempScripts.length, 4);
+      for (const p of seenTempScripts) {
+        assert.strictEqual(fs.existsSync(p), false, `Temp PHP script must be deleted in finally: ${p}`);
+      }
+
+      // Failure path: temp script must still be cleaned up in finally
+      let failedScriptPath = null;
+      await assert.rejects(
+        async () => await purgeDatabaseTransients(readDbConfig(fixtureDir), {
+          phpBin: '/mock/php',
+          runner: (_bin, args) => {
+            failedScriptPath = args[0];
+            assert.ok(fs.existsSync(failedScriptPath), 'Temp PHP script exists during call');
+            throw new Error('simulated php crash');
+          }
+        }),
+        /simulated php crash/
+      );
+      assert.ok(failedScriptPath, 'Expected temp script path to be captured');
+      assert.strictEqual(fs.existsSync(failedScriptPath), false, 'Temp PHP script must be deleted in finally even on error');
+    } finally {
+      fs.rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
   await ((PHP_CLI || MYSQLDUMP_CLI) ? runAsyncTest : (n) => skipTest(n, 'neither PHP nor mysqldump found'))('Test 2.3: Throws error on invalid DB credentials', async () => {
     const fixtureDir = createTempDir('invalid-db');
     const mockConfig = `<?php

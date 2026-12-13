@@ -104,13 +104,14 @@ export async function buildInstaller(projectPath, targetDir, options = {}) {
 
   const templateContent = fs.readFileSync(templatePath, 'utf8');
 
-  // 7. Thay thế toàn bộ các placeholder
+  // 7. Thay thế toàn bộ các placeholder (escape single-quoted PHP string literals)
+  const escapePhpSingleQuoted = (val) => String(val).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const renderedContent = templateContent
-    .replaceAll('{{AUTH_TOKEN}}', authToken)
-    .replaceAll('{{DEFAULT_DB_NAME}}', defaultDbName)
-    .replaceAll('{{SQL_FILENAME}}', sqlFilename)
-    .replaceAll('{{GENERATED_TIMESTAMP}}', timestamp)
-    .replaceAll('{{CREATED_AT}}', timestamp);
+    .replaceAll('{{AUTH_TOKEN}}', escapePhpSingleQuoted(authToken))
+    .replaceAll('{{DEFAULT_DB_NAME}}', escapePhpSingleQuoted(defaultDbName))
+    .replaceAll('{{SQL_FILENAME}}', escapePhpSingleQuoted(sqlFilename))
+    .replaceAll('{{GENERATED_TIMESTAMP}}', escapePhpSingleQuoted(timestamp))
+    .replaceAll('{{CREATED_AT}}', escapePhpSingleQuoted(timestamp));
 
   // 8. Đảm bảo thư mục target tồn tại và ghi file setup.php
   fs.mkdirSync(resolvedTargetDir, { recursive: true });

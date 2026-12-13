@@ -1,7 +1,6 @@
 import assert from 'node:assert';
 import test from 'node:test';
 import { findBinary } from '../scripts/lib/find-binary.mjs';
-import path from 'node:path';
 
 function createFakeDeps(platform, env, pathsSet, dirsMap = {}) {
   return {

@@ -323,6 +323,21 @@ test('skip-plugin for antigravity and claude (including fallback scan), and --fo
     });
     
     assert.ok(stdoutArr3.some(msg => msg.includes('claude') && msg.includes('skip-plugin')));
+
+    // Also test Claude v2 nested plugins object format
+    fs.rmSync(claudePlugins, { recursive: true, force: true });
+    fs.mkdirSync(claudePlugins, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudePlugins, 'installed_plugins.json'),
+      JSON.stringify({ version: 2, plugins: { 'wordpress-agent-skills@wordpress-agent-skills': [{ version: '1.0.0' }] } })
+    );
+    const stdoutArr4 = [];
+    await main(['--dry-run', '--agents=claude'], {
+      env: { WAS_HOME: home },
+      stdout: msg => stdoutArr4.push(msg),
+      stderr: () => {}
+    });
+    assert.ok(stdoutArr4.some(msg => msg.includes('claude') && msg.includes('skip-plugin')));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -404,6 +419,26 @@ test('Unknown skill → exit 1', async () => {
   try {
     const exitCode = await main(['--skills=nonexistent'], { env: { WAS_HOME: home }, stdout: () => {}, stderr: () => {} });
     assert.strictEqual(exitCode, 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Empty option values (--project=, --agents=, --skills=) → exit 1 and paths with = preserved', async () => {
+  const home = setupTempHome();
+  try {
+    assert.strictEqual(await main(['--project='], { env: { WAS_HOME: home }, stdout: () => {}, stderr: () => {} }), 1);
+    assert.strictEqual(await main(['--agents='], { env: { WAS_HOME: home }, stdout: () => {}, stderr: () => {} }), 1);
+    assert.strictEqual(await main(['--skills='], { env: { WAS_HOME: home }, stdout: () => {}, stderr: () => {} }), 1);
+
+    const eqProj = path.join(home, 'proj=v2');
+    const code = await main([`--project=${eqProj}`, '--agents=codex', '--skills=wp-agency-router'], {
+      env: { WAS_HOME: home },
+      stdout: () => {},
+      stderr: () => {}
+    });
+    assert.strictEqual(code, 0);
+    assert.ok(fs.existsSync(path.join(eqProj, '.agents', 'skills', 'wp-agency-router', 'SKILL.md')));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

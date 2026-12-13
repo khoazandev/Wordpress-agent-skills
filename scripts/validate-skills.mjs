@@ -133,13 +133,25 @@ export async function validateRepository(options = {}) {
 
   // V4: Manifest consistency
   const pkgJsonPath = path.join(rootDir, 'package.json');
+  const rootPluginPath = path.join(rootDir, 'plugin.json');
   const claudePkgPath = path.join(rootDir, '.claude-plugin', 'plugin.json');
   const claudeMktPath = path.join(rootDir, '.claude-plugin', 'marketplace.json');
   const codexPkgPath = path.join(rootDir, '.codex-plugin', 'plugin.json');
 
-  if (fs.existsSync(claudePkgPath) || fs.existsSync(claudeMktPath) || fs.existsSync(codexPkgPath)) {
+  if (fs.existsSync(rootPluginPath) || fs.existsSync(claudePkgPath) || fs.existsSync(claudeMktPath) || fs.existsSync(codexPkgPath)) {
     let pkg = { version: '', name: '' };
     try { pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')); } catch {}
+
+    if (fs.existsSync(rootPluginPath)) {
+      try {
+        const rootPlugin = JSON.parse(fs.readFileSync(rootPluginPath, 'utf8'));
+        if (rootPlugin.version !== pkg.version || rootPlugin.name !== pkg.name) {
+          addError('plugin.json', 1, 'V4', `Version or name mismatch with package.json`);
+        }
+      } catch (e) {
+        addError('plugin.json', 1, 'V4', `Invalid JSON`);
+      }
+    }
     
     if (fs.existsSync(claudePkgPath)) {
       try {
@@ -228,10 +240,10 @@ export async function validateRepository(options = {}) {
           addError(nFile, 1, 'V6', 'File contains UTF-8 BOM');
         }
       }
-      // if it's UTF-16LE BOM (FF FE)
-      if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+      // if it's UTF-16LE BOM (FF FE) or UTF-16BE BOM (FE FF)
+      if (buf.length >= 2 && ((buf[0] === 0xFF && buf[1] === 0xFE) || (buf[0] === 0xFE && buf[1] === 0xFF))) {
         if (!nFile.startsWith('tests/fixtures/')) {
-          addError(nFile, 1, 'V6', 'File is UTF-16LE');
+          addError(nFile, 1, 'V6', buf[0] === 0xFF ? 'File is UTF-16LE' : 'File is UTF-16BE');
         }
       }
       let text;
@@ -264,11 +276,11 @@ export async function validateRepository(options = {}) {
   // V3 History
   if (checkHistory) {
     try {
-      const commitList = execFileSync('git', ['rev-list', '--all'], { cwd: rootDir, encoding: 'utf8' }).split(/\r?\n/).filter(Boolean);
+      const commitList = execFileSync('git', ['rev-list', '--all'], { cwd: rootDir, encoding: 'utf8', maxBuffer: 32 << 20 }).split(/\r?\n/).filter(Boolean);
       const scannedBlobs = new Set();
 
       for (const commit of commitList) {
-        const treeItems = execFileSync('git', ['ls-tree', '-r', commit], { cwd: rootDir, encoding: 'utf8' }).split(/\r?\n/).filter(Boolean);
+        const treeItems = execFileSync('git', ['ls-tree', '-r', commit], { cwd: rootDir, encoding: 'utf8', maxBuffer: 32 << 20 }).split(/\r?\n/).filter(Boolean);
         for (const item of treeItems) {
           // format: 100644 blob sha1\tpath
           const parts = item.split('\t');

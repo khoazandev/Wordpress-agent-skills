@@ -16,6 +16,96 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
+ * Escape một chuỗi theo quy ước MySQL string literal (mysqldump / PDO::quote).
+ */
+function escapeMysqlString(str) {
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    switch (ch) {
+      case '\0': out += '\\0'; break;
+      case '\n': out += '\\n'; break;
+      case '\r': out += '\\r'; break;
+      case '\\': out += '\\\\'; break;
+      case "'": out += "\\'"; break;
+      case '"': out += '\\"'; break;
+      case '\x1a': out += '\\Z'; break;
+      default: out += ch; break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Quét một token PHP serialized string kể từ sau dấu mở ngoặc kép (`"` hoặc `\"`),
+ * hỗ trợ đầy đủ SQL-escaped sequences (`\"`, `\'`, `\\`, `\n`, `\r`, `\t`, `\0`, `\Z`)
+ * và tính độ dài byte UTF-8 trên giá trị đã unescape.
+ */
+function scanSerializedToken(rawContent, contentStart, declaredLen, isSqlEscaped) {
+  const closingDelim = isSqlEscaped ? '\\";' : '";';
+  if (rawContent.indexOf(closingDelim, contentStart) === -1) {
+    return null;
+  }
+
+  let pos = contentStart;
+  let byteCount = 0;
+  let unescaped = '';
+  let firstFallback = null;
+
+  while (pos < rawContent.length) {
+    if (rawContent.startsWith(closingDelim, pos)) {
+      if (byteCount === declaredLen) {
+        return {
+          rawInner: rawContent.slice(contentStart, pos),
+          unescaped,
+          endPos: pos + closingDelim.length
+        };
+      }
+      if (!firstFallback) {
+        firstFallback = {
+          rawInner: rawContent.slice(contentStart, pos),
+          unescaped,
+          endPos: pos + closingDelim.length
+        };
+      }
+      if (byteCount > declaredLen) {
+        break;
+      }
+    } else if (byteCount > declaredLen && firstFallback) {
+      break;
+    }
+
+    if (isSqlEscaped && rawContent[pos] === '\\' && pos + 1 < rawContent.length) {
+      const next = rawContent[pos + 1];
+      let ch;
+      switch (next) {
+        case '0': ch = '\0'; break;
+        case 'b': ch = '\b'; break;
+        case 'n': ch = '\n'; break;
+        case 'r': ch = '\r'; break;
+        case 't': ch = '\t'; break;
+        case 'Z': ch = '\x1a'; break;
+        case '\\': ch = '\\'; break;
+        case "'": ch = "'"; break;
+        case '"': ch = '"'; break;
+        default: ch = next; break;
+      }
+      unescaped += ch;
+      byteCount += Buffer.byteLength(ch, 'utf8');
+      pos += 2;
+    } else {
+      const cp = rawContent.codePointAt(pos);
+      const ch = String.fromCodePoint(cp);
+      unescaped += ch;
+      byteCount += Buffer.byteLength(ch, 'utf8');
+      pos += ch.length;
+    }
+  }
+
+  return firstFallback;
+}
+
+/**
  * Thay thế URL an toàn trong nội dung WordPress (hỗ trợ cả serialized data và raw strings)
  *
  * @param {string} rawContent - Chuỗi văn bản thô (có thể là JSON, SQL dump, post_content, hoặc serialized string)
@@ -24,51 +114,35 @@ import { fileURLToPath } from 'node:url';
  * @returns {string} Chuỗi sau khi đã thay thế an toàn với độ dài byte được cập nhật chuẩn xác
  */
 export function safeReplaceSerialized(rawContent, oldUrl, newUrl) {
-  if (typeof rawContent !== 'string') {
+  if (typeof rawContent !== 'string' || typeof oldUrl !== 'string' || typeof newUrl !== 'string') {
     return rawContent;
   }
-  if (!oldUrl || oldUrl === newUrl || !rawContent.includes(oldUrl)) {
+  const escapedOldUrl = escapeMysqlString(oldUrl);
+  if (!oldUrl || oldUrl === newUrl || (!rawContent.includes(oldUrl) && !rawContent.includes(escapedOldUrl))) {
     return rawContent;
   }
 
-  // Regex nhận diện cấu trúc serialized string: s:<length>:"<content>"; hoặc s:<length>:\"<content>\";
-  const regex = /s:(\d+):(\\?")([\s\S]*?)\2;/g;
+  const escapedNewUrl = escapeMysqlString(newUrl);
+
+  // Regex nhận diện đầu cấu trúc serialized string: s:<length>:" hoặc s:<length>:\"
+  const regex = /s:(\d+):(\\"|")/g;
   let result = '';
   let lastIndex = 0;
   let match;
 
   while ((match = regex.exec(rawContent)) !== null) {
-    const [fullMatch, lenStr, quote, initialContent] = match;
+    const [header, lenStr, quote] = match;
     const matchIndex = match.index;
     const declaredLen = parseInt(lenStr, 10);
+    const isSqlEscaped = quote === '\\"';
+    const contentStart = matchIndex + header.length;
 
-    let content = initialContent;
-    let actualFullMatch = fullMatch;
-    let fullMatchLength = fullMatch.length;
-
-    // Kiểm tra trường hợp content chứa ký tự "; bên trong khiến regex dừng sớm hơn độ dài thực tế
-    let currentByteLen = Buffer.byteLength(content, 'utf8');
-    if (currentByteLen < declaredLen) {
-      const quoteSemicolon = quote + ';';
-      let searchPos = matchIndex + fullMatchLength;
-      while (currentByteLen < declaredLen && searchPos < rawContent.length) {
-        const nextClosing = rawContent.indexOf(quoteSemicolon, searchPos);
-        if (nextClosing === -1) {
-          break;
-        }
-        const candidateFull = rawContent.slice(matchIndex, nextClosing + quoteSemicolon.length);
-        const candidateContent = rawContent.slice(matchIndex + `s:${lenStr}:${quote}`.length, nextClosing);
-        currentByteLen = Buffer.byteLength(candidateContent, 'utf8');
-        if (currentByteLen === declaredLen) {
-          content = candidateContent;
-          actualFullMatch = candidateFull;
-          fullMatchLength = candidateFull.length;
-          regex.lastIndex = nextClosing + quoteSemicolon.length;
-          break;
-        }
-        searchPos = nextClosing + 1;
-      }
+    const scanned = scanSerializedToken(rawContent, contentStart, declaredLen, isSqlEscaped);
+    if (!scanned) {
+      continue;
     }
+
+    const { rawInner, unescaped, endPos } = scanned;
 
     // 1. Xử lý đoạn văn bản không phải serialized nằm trước token hiện tại
     if (matchIndex > lastIndex) {
@@ -77,15 +151,24 @@ export function safeReplaceSerialized(rawContent, oldUrl, newUrl) {
     }
 
     // 2. Xử lý token serialized hiện tại
-    if (content.includes(oldUrl)) {
-      const replacedContent = content.replaceAll(oldUrl, newUrl);
-      const newByteLen = Buffer.byteLength(replacedContent, 'utf8');
-      result += `s:${newByteLen}:${quote}${replacedContent}${quote};`;
+    if (unescaped.includes(oldUrl)) {
+      const replacedUnescaped = unescaped.replaceAll(oldUrl, newUrl);
+      const newByteLen = Buffer.byteLength(replacedUnescaped, 'utf8');
+      let replacedOutput;
+      if (isSqlEscaped) {
+        replacedOutput = rawInner.includes(escapedOldUrl)
+          ? rawInner.replaceAll(escapedOldUrl, escapedNewUrl)
+          : escapeMysqlString(replacedUnescaped);
+      } else {
+        replacedOutput = replacedUnescaped;
+      }
+      result += `s:${newByteLen}:${quote}${replacedOutput}${quote};`;
     } else {
-      result += actualFullMatch;
+      result += rawContent.slice(matchIndex, endPos);
     }
 
-    lastIndex = matchIndex + fullMatchLength;
+    lastIndex = endPos;
+    regex.lastIndex = endPos;
   }
 
   // 3. Xử lý đoạn văn bản không phải serialized còn lại ở cuối chuỗi

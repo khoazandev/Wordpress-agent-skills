@@ -7,7 +7,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { buildInstaller } from '../scripts/installer_builder.mjs';
 
 console.log('=== RUNNING INSTALLER BUILDER TEST SUITE ===\n');
@@ -201,7 +201,8 @@ echo json_encode([
   // Test 6: Auto-creates targetDir if it does not already exist
   await runAsyncTest('Test 6: Auto-creates targetDir recursively if not already existent', async () => {
     const projectDir = createProjectFixture('mkdir_check_db');
-    const nonExistentTargetDir = path.join(os.tmpdir(), `wp-nested-${Date.now()}`, 'sub1', 'sub2');
+    const nestedBaseDir = path.join(os.tmpdir(), `wp-nested-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const nonExistentTargetDir = path.join(nestedBaseDir, 'sub1', 'sub2');
 
     assert.strictEqual(fs.existsSync(nonExistentTargetDir), false);
 
@@ -210,7 +211,136 @@ echo json_encode([
 
     // Clean up
     fs.rmSync(projectDir, { recursive: true, force: true });
-    fs.rmSync(path.join(os.tmpdir(), nonExistentTargetDir.split(path.sep)[2] || 'wp-nested'), { recursive: true, force: true });
+    fs.rmSync(nestedBaseDir, { recursive: true, force: true });
+  });
+
+  // Test 6b: Escapes single quotes and backslashes when injecting placeholders into PHP
+  await runAsyncTest('Test 6b: Escapes single quotes and backslashes in injected PHP constants', async () => {
+    const projectDir = createProjectFixture('escape_check_db');
+    const targetDir = createTargetFixture();
+    try {
+      const trickyToken = "abc'def\\ghi";
+      const result = await buildInstaller(projectDir, targetDir, { authToken: trickyToken });
+      const content = fs.readFileSync(result.installerPath, 'utf8');
+      assert.ok(content.includes("define('SETUP_AUTH_TOKEN', 'abc\\'def\\\\ghi');"), 'Must escape quotes and backslashes in PHP string literal');
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  // Test 6c: Hardening assertions on generated setup.php (Host header validation, POST-only self_destruct, uniform htmlspecialchars)
+  await runAsyncTest('Test 6c: Generated setup.php enforces Host regex, proxy opt-in flag, POST-only self_destruct, and uniform htmlspecialchars flags', async () => {
+    const projectDir = createProjectFixture('hardening_check_db');
+    const targetDir = createTargetFixture();
+    try {
+      const result = await buildInstaller(projectDir, targetDir);
+      const content = fs.readFileSync(result.installerPath, 'utf8');
+
+      // 1. Strict HTTP_HOST validation regex and explicit proxy trust flag
+      assert.ok(content.includes("preg_match('/^[a-z0-9.-]+(:\\d+)?$/i'"), 'setup.php must validate HTTP_HOST with strict regex');
+      assert.ok(content.includes('SETUP_TRUST_PROXY_HEADERS') && content.includes('WP_TRUST_PROXY_HEADERS'), 'setup.php must gate X-Forwarded-Proto behind explicit trust flag');
+
+      // 2. No query-string token auth; POST auth + PHP session hardening + CSRF + Referrer-Policy
+      assert.ok(!content.includes("$_GET['key']"), 'setup.php must NOT read auth token from $_GET[\'key\']');
+      assert.ok(!content.includes("$_GET['token']"), 'setup.php must NOT read auth token from $_GET[\'token\']');
+      assert.ok(!content.includes('<form method="GET"'), 'setup.php must NOT use GET form for authentication');
+      assert.ok(content.includes("header('Referrer-Policy: no-referrer')"), 'setup.php must send Referrer-Policy: no-referrer header');
+      assert.ok(content.includes('<meta name="referrer" content="no-referrer">'), 'setup.php must include no-referrer meta tag');
+      assert.ok(content.includes('session_regenerate_id(true)'), 'setup.php must regenerate session ID on authentication');
+      assert.ok(content.includes("'httponly' => true"), 'session cookie must set HttpOnly');
+      assert.ok(content.includes("'samesite' => 'Strict'"), 'session cookie must set SameSite=Strict');
+      assert.ok(content.includes("'secure' => $is_https"), 'session cookie must set Secure when HTTPS');
+      assert.ok(content.includes('setup_verify_csrf_token('), 'setup.php must verify CSRF token on state-changing POST actions');
+      assert.ok(content.includes('<input type="hidden" name="action" value="authenticate">'), 'auth form must submit via POST action=authenticate');
+      assert.ok(content.includes('<input type="hidden" name="action" value="do_install">'), 'install form must submit via POST action=do_install');
+      assert.ok(content.includes('<input type="hidden" name="csrf_token"'), 'forms must include hidden csrf_token input');
+      assert.ok(!content.includes('<input type="hidden" name="token"'), 'post-auth forms must NOT embed raw auth token in hidden inputs');
+      assert.ok(!content.includes('?action=self_destruct'), 'setup.php must NOT contain GET links to ?action=self_destruct');
+      assert.ok(content.includes('<input type="hidden" name="action" value="self_destruct">'), 'setup.php must submit self_destruct via POST form');
+      assert.ok(content.includes("($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST'"), 'state-changing handlers must reject non-POST requests');
+      assert.ok(content.includes('http_response_code(405)'), 'state-changing handlers must return 405 for non-POST requests');
+      assert.ok(content.includes("header('Allow: POST')"), '405 response must include Allow: POST header');
+
+      // 3. Every htmlspecialchars(...) call includes ENT_QUOTES, 'UTF-8'
+      const hscCalls = [];
+      let idx = 0;
+      while ((idx = content.indexOf('htmlspecialchars(', idx)) !== -1) {
+        let depth = 0;
+        let end = idx + 'htmlspecialchars'.length;
+        for (; end < content.length; end++) {
+          if (content[end] === '(') depth++;
+          else if (content[end] === ')') {
+            depth--;
+            if (depth === 0) { end++; break; }
+          }
+        }
+        hscCalls.push(content.slice(idx, end));
+        idx = end;
+      }
+      assert.ok(hscCalls.length >= 10, `Expected at least 10 htmlspecialchars calls, got ${hscCalls.length}`);
+      for (const call of hscCalls) {
+        assert.ok(
+          call.includes("ENT_QUOTES, 'UTF-8'"),
+          `htmlspecialchars call missing ENT_QUOTES, 'UTF-8': ${call}`
+        );
+      }
+
+      // 4. If PHP CLI is available, verify detect_current_url(), is_https_request(), session auth, and CSRF helpers
+      if (PHP_CLI) {
+        const probeScript = `<?php
+define('SETUP_TESTING_MODE', true);
+require_once '${result.installerPath.replace(/\\/g, '/')}';
+$_SERVER['HTTP_HOST'] = 'evil.com/path@inject';
+$_SERVER['SERVER_NAME'] = 'safe.local';
+$_SERVER['SCRIPT_NAME'] = '/setup.php';
+$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+$url1 = detect_current_url();
+$https1 = is_https_request();
+$_SERVER['HTTP_HOST'] = 'demo.local:8080';
+$url2 = detect_current_url();
+define('SETUP_TRUST_PROXY_HEADERS', true);
+$url3 = detect_current_url();
+$https3 = is_https_request();
+$_SESSION = [];
+$auth_before = setup_is_authenticated();
+$csrf1 = setup_get_csrf_token();
+$csrf_ok = setup_verify_csrf_token($csrf1);
+$csrf_bad = setup_verify_csrf_token('wrong-csrf-token');
+setup_mark_authenticated();
+$auth_after = setup_is_authenticated();
+$csrf2 = setup_get_csrf_token();
+echo json_encode([
+    'url1' => $url1,
+    'url2' => $url2,
+    'url3' => $url3,
+    'https1' => $https1,
+    'https3' => $https3,
+    'auth_before' => $auth_before,
+    'auth_after' => $auth_after,
+    'csrf_ok' => $csrf_ok,
+    'csrf_bad' => $csrf_bad,
+    'csrf_rotated' => ($csrf1 !== $csrf2 && strlen($csrf2) === 64),
+]);
+`;
+        const probePath = path.join(targetDir, 'hardening_probe.php');
+        fs.writeFileSync(probePath, probeScript, 'utf8');
+        const out = JSON.parse(execFileSync(PHP_CLI, [probePath], { encoding: 'utf8' }).trim());
+        assert.strictEqual(out.url1, 'http://safe.local', 'Forged HTTP_HOST must fall back and ignore untrusted X-Forwarded-Proto');
+        assert.strictEqual(out.url2, 'http://demo.local:8080', 'Valid host:port must be accepted over http when proxy untrusted');
+        assert.strictEqual(out.url3, 'https://demo.local:8080', 'X-Forwarded-Proto must be honored when SETUP_TRUST_PROXY_HEADERS is true');
+        assert.strictEqual(out.https1, false, 'Untrusted X-Forwarded-Proto must not enable HTTPS');
+        assert.strictEqual(out.https3, true, 'Trusted X-Forwarded-Proto must enable HTTPS');
+        assert.strictEqual(out.auth_before, false, 'Session must start unauthenticated');
+        assert.strictEqual(out.auth_after, true, 'setup_mark_authenticated must authenticate session');
+        assert.strictEqual(out.csrf_ok, true, 'Valid CSRF token must verify');
+        assert.strictEqual(out.csrf_bad, false, 'Invalid CSRF token must be rejected');
+        assert.strictEqual(out.csrf_rotated, true, 'CSRF token must rotate on authentication');
+      }
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(targetDir, { recursive: true, force: true });
+    }
   });
 
   // Test 7: Safety guards against missing projectPath, non-existent directory, missing wp-config.php, and missing targetDir

@@ -32,19 +32,79 @@ define('SETUP_GENERATED_AT', '{{GENERATED_TIMESTAMP}}');
 // ==============================================================================
 
 /**
- * Lấy Auth Token từ request (GET hoặc POST)
+ * Thiết lập các HTTP security header bắt buộc (Referrer-Policy, nosniff, no-store)
  */
-function get_request_token() {
-    if (!empty($_POST['token'])) {
-        return trim((string)$_POST['token']);
+function setup_send_security_headers() {
+    if (headers_sent()) {
+        return;
     }
-    if (!empty($_GET['key'])) {
-        return trim((string)$_GET['key']);
+    header('Referrer-Policy: no-referrer');
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+}
+
+/**
+ * Xác định yêu cầu hiện tại có đang chạy qua HTTPS hay không
+ * Chỉ tin X-Forwarded-Proto/SSL khi bật cờ cấu hình rõ ràng.
+ */
+function is_https_request() {
+    $trust_proxy = (defined('SETUP_TRUST_PROXY_HEADERS') && SETUP_TRUST_PROXY_HEADERS === true)
+        || (defined('WP_TRUST_PROXY_HEADERS') && WP_TRUST_PROXY_HEADERS === true);
+    $forwarded_proto = !empty($_SERVER['HTTP_X_FORWARDED_PROTO'])
+        ? strtolower(trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_PROTO'])[0]))
+        : '';
+    return (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+        || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
+        || ($trust_proxy && $forwarded_proto === 'https')
+        || ($trust_proxy && !empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower((string)$_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
+}
+
+/**
+ * Khởi tạo PHP Session với cờ cookie bảo mật (HttpOnly, SameSite=Strict, Secure nếu HTTPS)
+ */
+function setup_start_session() {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        return;
     }
-    if (!empty($_GET['token'])) {
-        return trim((string)$_GET['token']);
+    $is_https = is_https_request();
+    @ini_set('session.use_strict_mode', '1');
+    @ini_set('session.use_only_cookies', '1');
+    @ini_set('session.cookie_httponly', '1');
+    @ini_set('session.cookie_samesite', 'Strict');
+    if ($is_https) {
+        @ini_set('session.cookie_secure', '1');
     }
-    return '';
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path' => '/',
+        'secure' => $is_https,
+        'httponly' => true,
+        'samesite' => 'Strict',
+    ]);
+    session_start();
+}
+
+/**
+ * Hủy phiên làm việc PHP Session an toàn
+ */
+function setup_destroy_session() {
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        return;
+    }
+    $_SESSION = [];
+    if (ini_get('session.use_cookies') && !headers_sent()) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', [
+            'expires' => time() - 42000,
+            'path' => $params['path'] ?? '/',
+            'domain' => $params['domain'] ?? '',
+            'secure' => (bool)($params['secure'] ?? false),
+            'httponly' => true,
+            'samesite' => 'Strict',
+        ]);
+    }
+    @session_destroy();
 }
 
 /**
@@ -55,6 +115,51 @@ function is_token_valid($input_token) {
         return false;
     }
     return hash_equals(SETUP_AUTH_TOKEN, $input_token);
+}
+
+/**
+ * Kiểm tra trạng thái đã xác thực trong PHP Session (gắn với hash của SETUP_AUTH_TOKEN)
+ */
+function setup_is_authenticated() {
+    if (empty($_SESSION['setup_authenticated']) || $_SESSION['setup_authenticated'] !== true) {
+        return false;
+    }
+    $expected_hash = hash('sha256', SETUP_AUTH_TOKEN);
+    return !empty($_SESSION['setup_auth_hash'])
+        && is_string($_SESSION['setup_auth_hash'])
+        && hash_equals($expected_hash, $_SESSION['setup_auth_hash']);
+}
+
+/**
+ * Đánh dấu phiên đã xác thực và tái sinh Session ID + CSRF token (chống Session Fixation)
+ */
+function setup_mark_authenticated() {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_regenerate_id(true);
+    }
+    $_SESSION['setup_authenticated'] = true;
+    $_SESSION['setup_auth_hash'] = hash('sha256', SETUP_AUTH_TOKEN);
+    $_SESSION['setup_csrf_token'] = bin2hex(random_bytes(32));
+}
+
+/**
+ * Lấy hoặc sinh mới CSRF token cho phiên hiện tại
+ */
+function setup_get_csrf_token() {
+    if (empty($_SESSION['setup_csrf_token']) || !is_string($_SESSION['setup_csrf_token'])) {
+        $_SESSION['setup_csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['setup_csrf_token'];
+}
+
+/**
+ * Xác minh CSRF token từ request POST bằng so sánh hằng thời gian
+ */
+function setup_verify_csrf_token($provided) {
+    if (!is_string($provided) || $provided === '' || empty($_SESSION['setup_csrf_token']) || !is_string($_SESSION['setup_csrf_token'])) {
+        return false;
+    }
+    return hash_equals($_SESSION['setup_csrf_token'], $provided);
 }
 
 /**
@@ -72,6 +177,26 @@ function check_ttl_expiration() {
         'remaining_seconds' => max(0, $ttl_limit - $elapsed),
         'created_at' => $created_time
     ];
+}
+
+/**
+ * Phân tích chuỗi DB_HOST hỗ trợ định dạng host hoặc host:port cho PDO DSN
+ */
+function build_mysql_dsn($db_host, $db_name = null) {
+    $host = $db_host;
+    $port = null;
+    if (preg_match('/^([^:]+):(\d+)$/', $db_host, $m)) {
+        $host = $m[1];
+        $port = (int)$m[2];
+    }
+    $dsn = "mysql:host={$host}";
+    if ($port !== null) {
+        $dsn .= ";port={$port}";
+    }
+    if ($db_name !== null && $db_name !== '') {
+        $dsn .= ";dbname={$db_name}";
+    }
+    return $dsn . ";charset=utf8mb4";
 }
 
 /**
@@ -100,12 +225,12 @@ function check_self_locking() {
     $db_host = $m_host[1] ?? 'localhost';
     $prefix  = $m_prefix[1] ?? 'wp_';
 
-    if (empty($db_name) || empty($db_user)) {
+    if (empty($db_name) || empty($db_user) || !preg_match('/^[A-Za-z0-9_]+$/', $prefix)) {
         return false;
     }
 
     try {
-        $pdo = new PDO("mysql:host={$db_host};dbname={$db_name};charset=utf8mb4", $db_user, $db_pass, [
+        $pdo = new PDO(build_mysql_dsn($db_host, $db_name), $db_user, $db_pass, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT,
             PDO::ATTR_TIMEOUT => 2
         ]);
@@ -129,15 +254,18 @@ function check_self_locking() {
 
 /**
  * Tự động phát hiện URL hiện tại của thư mục cài đặt
+ * Validate HTTP_HOST chặt chẽ chống Host Header Injection và chỉ tin X-Forwarded-Proto khi bật cờ cấu hình.
  */
 function detect_current_url() {
-    $is_https = (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) !== 'off')
-        || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
-        || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO']) === 'https')
-        || (!empty($_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower($_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');
+    $is_https = is_https_request();
 
     $protocol = $is_https ? 'https://' : 'http://';
-    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $raw_host = trim((string)($_SERVER['HTTP_HOST'] ?? ''));
+    if (!preg_match('/^[a-z0-9.-]+(:\d+)?$/i', $raw_host)) {
+        $server_name = trim((string)($_SERVER['SERVER_NAME'] ?? ''));
+        $raw_host = preg_match('/^[a-z0-9.-]+(:\d+)?$/i', $server_name) ? $server_name : 'localhost';
+    }
+    $host = $raw_host;
 
     $raw_script = $_SERVER['SCRIPT_NAME'] ?? '/setup.php';
     $script_dir = str_replace('\\', '/', dirname($raw_script));
@@ -282,7 +410,7 @@ function safe_replace_serialized_bytes($data, $search, $replace) {
  */
 function execute_sql_file($pdo, $sql_filepath) {
     if (!file_exists($sql_filepath)) {
-        throw new Exception("Không tìm thấy file SQL cơ sở dữ liệu tại: " . htmlspecialchars($sql_filepath));
+        throw new Exception("Không tìm thấy file SQL cơ sở dữ liệu tại: " . basename($sql_filepath));
     }
 
     $handle = @fopen($sql_filepath, 'r');
@@ -387,24 +515,43 @@ function update_or_create_wp_config($db_name, $db_user, $db_pass, $db_host) {
         throw new Exception("Không tìm thấy file wp-config.php hoặc wp-config-sample.php trong thư mục gốc!");
     }
 
-    // Cập nhật thông số kết nối Database
-    $content = preg_replace("/(define\s*\(\s*['\"]DB_NAME['\"]\s*,\s*['\"])(.*?)(['\"]\s*\);)/", "\${1}{$db_name}\${3}", $content);
-    $content = preg_replace("/(define\s*\(\s*['\"]DB_USER['\"]\s*,\s*['\"])(.*?)(['\"]\s*\);)/", "\${1}{$db_user}\${3}", $content);
-    $content = preg_replace("/(define\s*\(\s*['\"]DB_PASSWORD['\"]\s*,\s*['\"])(.*?)(['\"]\s*\);)/", "\${1}{$db_pass}\${3}", $content);
-    $content = preg_replace("/(define\s*\(\s*['\"]DB_HOST['\"]\s*,\s*['\"])(.*?)(['\"]\s*\);)/", "\${1}{$db_host}\${3}", $content);
+    // Cập nhật thông số kết nối Database an toàn (chống PHP injection & backreference $1)
+    $replace_wp_define = function ($src, $const_name, $val) {
+        $exported = var_export((string)$val, true);
+        return preg_replace_callback(
+            "/(define\s*\(\s*['\"]" . preg_quote($const_name, '/') . "['\"]\s*,\s*)(?:'(?:\\\\.|[^'\\\\])*'|\"(?:\\\\.|[^\"\\\\])*\")(\s*\);)/",
+            function ($m) use ($exported) {
+                return $m[1] . $exported . $m[2];
+            },
+            $src,
+            1
+        );
+    };
+    $content = $replace_wp_define($content, 'DB_NAME', $db_name);
+    $content = $replace_wp_define($content, 'DB_USER', $db_user);
+    $content = $replace_wp_define($content, 'DB_PASSWORD', $db_pass);
+    $content = $replace_wp_define($content, 'DB_HOST', $db_host);
 
     // Chèn khối mã Dynamic URL nếu chưa có
     if (strpos($content, 'WP_HOME') === false && strpos($content, 'DYNAMIC_WP_URL') === false) {
         $dynamic_snippet = "\n// DYNAMIC_WP_URL: Tu dong nhan dien URL cho Localhost / Live Server\n"
             . "if (!defined('WP_HOME') || !defined('WP_SITEURL')) {\n"
             . "    if (php_sapi_name() !== 'cli' && isset(\$_SERVER['HTTP_HOST'])) {\n"
-            . "        \$is_ssl = (!empty(\$_SERVER['HTTPS']) && strtolower(\$_SERVER['HTTPS']) !== 'off') || (isset(\$_SERVER['SERVER_PORT']) && (int)\$_SERVER['SERVER_PORT'] === 443);\n"
-            . "        \$proto  = \$is_ssl ? 'https://' : 'http://';\n"
-            . "        \$s_dir  = str_replace('\\\\', '/', dirname(\$_SERVER['SCRIPT_NAME'] ?? '/index.php'));\n"
-            . "        \$clean  = trim(preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', \$s_dir), '/');\n"
-            . "        \$b_url  = rtrim(\$proto . \$_SERVER['HTTP_HOST'] . (\$clean === '' ? '' : '/' . \$clean), '/');\n"
-            . "        if (!defined('WP_HOME')) define('WP_HOME', \$b_url);\n"
-            . "        if (!defined('WP_SITEURL')) define('WP_SITEURL', \$b_url);\n"
+            . "        \$raw_host = trim((string)\$_SERVER['HTTP_HOST']);\n"
+            . "        if (preg_match('/^[a-z0-9.-]+(:\\d+)?\$/i', \$raw_host)) {\n"
+            . "            \$trust_proxy = defined('WP_TRUST_PROXY_HEADERS') && WP_TRUST_PROXY_HEADERS === true;\n"
+            . "            \$fwd_proto = !empty(\$_SERVER['HTTP_X_FORWARDED_PROTO']) ? strtolower(trim(explode(',', (string)\$_SERVER['HTTP_X_FORWARDED_PROTO'])[0])) : '';\n"
+            . "            \$is_ssl = (!empty(\$_SERVER['HTTPS']) && strtolower((string)\$_SERVER['HTTPS']) !== 'off')\n"
+            . "                || (isset(\$_SERVER['SERVER_PORT']) && (int)\$_SERVER['SERVER_PORT'] === 443)\n"
+            . "                || (\$trust_proxy && \$fwd_proto === 'https')\n"
+            . "                || (\$trust_proxy && !empty(\$_SERVER['HTTP_X_FORWARDED_SSL']) && strtolower((string)\$_SERVER['HTTP_X_FORWARDED_SSL']) === 'on');\n"
+            . "            \$proto  = \$is_ssl ? 'https://' : 'http://';\n"
+            . "            \$s_dir  = str_replace('\\\\', '/', dirname(\$_SERVER['SCRIPT_NAME'] ?? '/index.php'));\n"
+            . "            \$clean  = trim(preg_replace('#/(wp-admin|wp-content|wp-includes).*$#', '', \$s_dir), '/');\n"
+            . "            \$b_url  = rtrim(\$proto . \$raw_host . (\$clean === '' ? '' : '/' . \$clean), '/');\n"
+            . "            if (!defined('WP_HOME')) define('WP_HOME', \$b_url);\n"
+            . "            if (!defined('WP_SITEURL')) define('WP_SITEURL', \$b_url);\n"
+            . "        }\n"
             . "    }\n"
             . "}\n\n";
 
@@ -483,7 +630,8 @@ function render_html_layout($title, $body_content, $badge = '') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title><?php echo htmlspecialchars($title); ?> - WordPress 1-Click Installer</title>
+    <meta name="referrer" content="no-referrer">
+    <title><?php echo htmlspecialchars($title, ENT_QUOTES, 'UTF-8'); ?> - WordPress 1-Click Installer</title>
     <style>
         :root {
             --primary: #2563eb;
@@ -605,6 +753,15 @@ function render_html_layout($title, $body_content, $badge = '') {
             grid-template-columns: 1fr 1fr;
             gap: 16px;
         }
+        @media (max-width: 600px) {
+            .grid-2 {
+                grid-template-columns: 1fr;
+            }
+        }
+        .btn:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
+        }
         .btn {
             display: inline-flex;
             align-items: center;
@@ -678,12 +835,12 @@ function render_html_layout($title, $body_content, $badge = '') {
 <div class="container">
     <div class="header">
         <h1>
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
-            <?php echo htmlspecialchars($title); ?>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+            <?php echo htmlspecialchars($title, ENT_QUOTES, 'UTF-8'); ?>
         </h1>
         <p>Bộ công cụ cài đặt & khôi phục toàn diện WordPress (Bản giao độc lập)</p>
         <?php if (!empty($badge)): ?>
-            <div class="badge"><?php echo htmlspecialchars($badge); ?></div>
+            <div class="badge"><?php echo htmlspecialchars($badge, ENT_QUOTES, 'UTF-8'); ?></div>
         <?php endif; ?>
     </div>
     <div class="content">
@@ -695,6 +852,20 @@ function render_html_layout($title, $body_content, $badge = '') {
     <?php
 }
 
+/**
+ * Tạo form POST an toàn (kèm CSRF token) cho hành động tự hủy setup.php
+ */
+function render_self_destruct_form($csrf_token, $button_html, $confirm_msg) {
+    $safe_csrf = htmlspecialchars((string)$csrf_token, ENT_QUOTES, 'UTF-8');
+    $safe_confirm = htmlspecialchars((string)$confirm_msg, ENT_QUOTES, 'UTF-8');
+    $safe_action = htmlspecialchars(basename(__FILE__), ENT_QUOTES, 'UTF-8');
+    return '<form method="POST" action="' . $safe_action . '" onsubmit="return confirm(\'' . $safe_confirm . '\');">'
+        . '<input type="hidden" name="action" value="self_destruct">'
+        . '<input type="hidden" name="csrf_token" value="' . $safe_csrf . '">'
+        . '<button type="submit" class="btn btn-danger">' . $button_html . '</button>'
+        . '</form>';
+}
+
 // ==============================================================================
 // 4. LUỒNG ĐIỀU PHỐI VÀ XỬ LÝ CHÍNH
 // ==============================================================================
@@ -703,48 +874,70 @@ if (defined('SETUP_TESTING_MODE') && SETUP_TESTING_MODE === true) {
     return;
 }
 
-$request_token = get_request_token();
-$action = $_GET['action'] ?? $_POST['action'] ?? '';
+setup_send_security_headers();
+setup_start_session();
 
-// Xử lý tự hủy file nếu có yêu cầu
-if ($action === 'self_destruct') {
-    // Chỉ cho phép tự hủy nếu có token hợp lệ hoặc trang đã bị khóa
-    $lock_info = check_self_locking();
-    if (!is_token_valid($request_token) && !$lock_info) {
-        http_response_code(403);
-        $html = '<div class="alert alert-danger"><strong>403 Forbidden:</strong> Yêu cầu Khóa xác thực (Auth Token) hợp lệ để thực hiện thao tác tự hủy.</div>';
-        render_html_layout('Từ Chối Truy Cập', $html, 'Lỗi Bảo Mật');
-        exit;
+$self_script = htmlspecialchars(basename(__FILE__), ENT_QUOTES, 'UTF-8');
+$request_method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+$requested_action = trim((string)($_POST['action'] ?? $_GET['action'] ?? ''));
+$state_changing_actions = ['authenticate', 'self_destruct', 'do_install', 'install'];
+
+// Chặn mọi hành động thay đổi trạng thái không dùng phương thức POST
+if (in_array($requested_action, $state_changing_actions, true) && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    http_response_code(405);
+    if (!headers_sent()) {
+        header('Allow: POST');
     }
-
-    $destruct_result = perform_self_destruct();
-    $alert_class = 'alert-' . ($destruct_result['status'] === 'success' ? 'success' : ($destruct_result['status'] === 'warning' ? 'warning' : 'danger'));
-
-    $html = '<div class="alert ' . $alert_class . '"><strong>' . htmlspecialchars($destruct_result['message']) . '</strong></div>';
-    $html .= '<p style="margin-bottom: 20px; font-size: 14px; color: var(--text-muted);">Trình cài đặt setup.php đã được xử lý an toàn nhằm loại bỏ hoàn toàn các rủi ro bảo mật cho website của bạn.</p>';
-    $html .= '<a href="' . htmlspecialchars(detect_current_url()) . '/wp-admin/" class="btn btn-primary">Đăng Nhập Quản Trị WP-Admin</a>';
-
-    render_html_layout('Tự Hủy Trình Cài Đặt', $html, 'Bảo Mật Hệ Thống');
+    $html = '<div class="alert alert-danger" role="alert"><strong>405 Method Not Allowed:</strong> Thao tác thay đổi trạng thái chỉ chấp nhận yêu cầu POST hợp lệ.</div>';
+    render_html_layout('Phương Thức Không Hợp Lệ', $html, 'Lỗi Bảo Mật');
     exit;
 }
 
-// --- LAYER 1: KIỂM TRA AUTH TOKEN ---
-if (!is_token_valid($request_token)) {
-    http_response_code(403);
-    $error_msg = !empty($request_token) ? 'Khóa xác thực (Auth Token) không chính xác. Vui lòng kiểm tra lại!' : '';
+$post_action = ($request_method === 'POST') ? trim((string)($_POST['action'] ?? '')) : '';
+$auth_error = '';
 
+// Xử lý đăng nhập xác thực qua POST + CSRF token (không chấp nhận token qua URL query string)
+if ($request_method === 'POST' && $post_action === 'authenticate') {
+    $posted_csrf = (string)($_POST['csrf_token'] ?? '');
+    $posted_token = trim((string)($_POST['token'] ?? ''));
+
+    if (!setup_verify_csrf_token($posted_csrf)) {
+        http_response_code(403);
+        $auth_error = 'Mã chống giả mạo (CSRF token) không hợp lệ hoặc phiên làm việc đã hết hạn. Vui lòng tải lại trang và thử lại!';
+    } elseif (!is_token_valid($posted_token)) {
+        http_response_code(403);
+        $auth_error = 'Khóa xác thực (Auth Token) không chính xác. Vui lòng kiểm tra lại!';
+    } else {
+        setup_mark_authenticated();
+        if (!headers_sent()) {
+            header('Location: ' . basename(__FILE__), true, 303);
+            exit;
+        }
+    }
+}
+
+// --- LAYER 1: KIỂM TRA PHIÊN XÁC THỰC (PHP SESSION) ---
+if (!setup_is_authenticated()) {
+    http_response_code(403);
+    if ($auth_error === '' && preg_match('/(?:^|&)(?:key|token)=/i', (string)($_SERVER['QUERY_STRING'] ?? ''))) {
+        $auth_error = 'Không chấp nhận truyền Auth Token qua tham số URL vì lý do bảo mật. Vui lòng nhập trực tiếp vào biểu mẫu bên dưới.';
+    }
+
+    $csrf_token = setup_get_csrf_token();
     $html = '';
-    if (!empty($error_msg)) {
-        $html .= '<div class="alert alert-danger"><strong>403 Forbidden:</strong> ' . htmlspecialchars($error_msg) . '</div>';
+    if ($auth_error !== '') {
+        $html .= '<div class="alert alert-danger" role="alert"><strong>403 Forbidden:</strong> ' . htmlspecialchars($auth_error, ENT_QUOTES, 'UTF-8') . '</div>';
     } else {
         $html .= '<div class="alert alert-info"><strong>Yêu Cầu Xác Thực:</strong> Để bảo vệ an toàn cho website, trình cài đặt yêu cầu <strong>Khóa xác thực (Auth Token)</strong> được cấp trong báo cáo đóng gói dự án.</div>';
     }
 
-    $html .= '<form method="GET" action="">';
+    $html .= '<form method="POST" action="' . $self_script . '">';
+    $html .= '  <input type="hidden" name="action" value="authenticate">';
+    $html .= '  <input type="hidden" name="csrf_token" value="' . htmlspecialchars($csrf_token, ENT_QUOTES, 'UTF-8') . '">';
     $html .= '  <div class="form-group">';
-    $html .= '    <label for="input_key">Nhập Auth Token</label>';
-    $html .= '    <input type="text" id="input_key" name="key" class="form-control" placeholder="Ví dụ: a1b2c3d4e5f6..." required autofocus>';
-    $html .= '    <div class="hint">Khóa này được sinh tự động khi chạy lệnh đóng gói dự án.</div>';
+    $html .= '    <label for="input_token">Nhập Auth Token</label>';
+    $html .= '    <input type="password" id="input_token" name="token" class="form-control" placeholder="Nhập khóa xác thực được cấp..." autocomplete="off" required autofocus>';
+    $html .= '    <div class="hint">Khóa này được sinh tự động khi chạy lệnh đóng gói dự án và chỉ được xác thực qua biểu mẫu POST an toàn.</div>';
     $html .= '  </div>';
     $html .= '  <button type="submit" class="btn btn-primary">Xác Thực & Mở Khóa Trình Cài Đặt</button>';
     $html .= '</form>';
@@ -753,13 +946,39 @@ if (!is_token_valid($request_token)) {
     exit;
 }
 
+$csrf_token = setup_get_csrf_token();
+
+// Xử lý tự hủy file nếu có yêu cầu (chỉ chấp nhận POST + phiên đã xác thực + CSRF token hợp lệ)
+if ($request_method === 'POST' && $post_action === 'self_destruct') {
+    $posted_csrf = (string)($_POST['csrf_token'] ?? '');
+    if (!setup_verify_csrf_token($posted_csrf)) {
+        http_response_code(403);
+        $html = '<div class="alert alert-danger" role="alert"><strong>403 Forbidden:</strong> Mã chống giả mạo (CSRF token) không hợp lệ. Vui lòng tải lại trang và thử lại thao tác tự hủy.</div>';
+        render_html_layout('Từ Chối Truy Cập', $html, 'Lỗi Bảo Mật (CSRF)');
+        exit;
+    }
+
+    $destruct_result = perform_self_destruct();
+    if ($destruct_result['status'] === 'success') {
+        setup_destroy_session();
+    }
+    $alert_class = 'alert-' . ($destruct_result['status'] === 'success' ? 'success' : ($destruct_result['status'] === 'warning' ? 'warning' : 'danger'));
+
+    $html = '<div class="alert ' . $alert_class . '" role="status"><strong>' . htmlspecialchars($destruct_result['message'], ENT_QUOTES, 'UTF-8') . '</strong></div>';
+    $html .= '<p style="margin-bottom: 20px; font-size: 14px; color: var(--text-muted);">Trình cài đặt setup.php đã được xử lý an toàn nhằm loại bỏ hoàn toàn các rủi ro bảo mật cho website của bạn.</p>';
+    $html .= '<a href="' . htmlspecialchars(detect_current_url(), ENT_QUOTES, 'UTF-8') . '/wp-admin/" class="btn btn-primary">Đăng Nhập Quản Trị WP-Admin</a>';
+
+    render_html_layout('Tự Hủy Trình Cài Đặt', $html, 'Bảo Mật Hệ Thống');
+    exit;
+}
+
 // --- LAYER 2: KIỂM TRA THỜI GIAN HOẠT ĐỘNG (TTL 24H) ---
 $ttl_info = check_ttl_expiration();
 if ($ttl_info['expired']) {
     http_response_code(403);
-    $html = '<div class="alert alert-danger"><strong>Khóa Cài Đặt Đã Hết Hạn:</strong> File setup.php này đã vượt quá thời hạn sử dụng an toàn (24 giờ kể từ thời điểm tạo). Trình cài đặt đã tự động khóa vĩnh viễn để bảo vệ máy chủ.</div>';
+    $html = '<div class="alert alert-danger" role="alert"><strong>Khóa Cài Đặt Đã Hết Hạn:</strong> File setup.php này đã vượt quá thời hạn sử dụng an toàn (24 giờ kể từ thời điểm tạo). Trình cài đặt đã tự động khóa vĩnh viễn để bảo vệ máy chủ.</div>';
     $html .= '<p style="margin-bottom: 24px; font-size: 14px; color: var(--text-muted);">Vui lòng thực hiện lại quy trình đóng gói dự án để sinh mã token mới, hoặc xóa file này ngay lập tức.</p>';
-    $html .= '<a href="?action=self_destruct&token=' . urlencode($request_token) . '" class="btn btn-danger" onclick="return confirm(\'Bạn có chắc chắn muốn xóa file này không?\');">Xóa Ngay File setup.php Này</a>';
+    $html .= render_self_destruct_form($csrf_token, 'Xóa Ngay File setup.php Này', 'Bạn có chắc chắn muốn xóa file này không?');
 
     render_html_layout('Trình Cài Đặt Đã Hết Hạn', $html, 'Cơ Chế Bảo Mật Lớp 2 (TTL)');
     exit;
@@ -769,20 +988,27 @@ if ($ttl_info['expired']) {
 $lock_status = check_self_locking();
 if ($lock_status && $lock_status['locked']) {
     http_response_code(403);
-    $html = '<div class="alert alert-warning"><strong>Website Đã Được Cài Đặt:</strong> Cơ sở dữ liệu <code>' . htmlspecialchars($lock_status['dbname']) . '</code> đã được kết nối và cấu hình hoàn tất cho tên miền <code>' . htmlspecialchars($lock_status['siteurl']) . '</code>.</div>';
+    $html = '<div class="alert alert-warning" role="alert"><strong>Website Đã Được Cài Đặt:</strong> Cơ sở dữ liệu <code>' . htmlspecialchars($lock_status['dbname'], ENT_QUOTES, 'UTF-8') . '</code> đã được kết nối và cấu hình hoàn tất cho tên miền <code>' . htmlspecialchars($lock_status['siteurl'], ENT_QUOTES, 'UTF-8') . '</code>.</div>';
     $html .= '<p style="margin-bottom: 20px; font-size: 14px; color: var(--text-muted);">Trình cài đặt <code>setup.php</code> đã tự động kích hoạt tính năng Tự Khóa (Self-Locking) để ngăn chặn các cuộc tấn công ghi đè hoặc nạp lại dữ liệu (Anti-Replay Attack).</p>';
     $html .= '<div style="display: flex; gap: 12px; margin-bottom: 16px;">';
-    $html .= '  <a href="' . htmlspecialchars($lock_status['siteurl']) . '" class="btn btn-secondary" target="_blank">Xem Trang Chủ</a>';
-    $html .= '  <a href="' . htmlspecialchars($lock_status['siteurl']) . '/wp-admin/" class="btn btn-primary" target="_blank">Vào Quản Trị WP-Admin</a>';
+    $html .= '  <a href="' . htmlspecialchars($lock_status['siteurl'], ENT_QUOTES, 'UTF-8') . '" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">Xem Trang Chủ</a>';
+    $html .= '  <a href="' . htmlspecialchars($lock_status['siteurl'], ENT_QUOTES, 'UTF-8') . '/wp-admin/" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Vào Quản Trị WP-Admin</a>';
     $html .= '</div>';
-    $html .= '<a href="?action=self_destruct&token=' . urlencode($request_token) . '" class="btn btn-danger" onclick="return confirm(\'Bạn có chắc chắn muốn xóa file setup.php này để bảo vệ website?\');">Tự Hủy File setup.php Ngay (Khuyến Nghị)</a>';
+    $html .= render_self_destruct_form($csrf_token, 'Tự Hủy File setup.php Ngay (Khuyến Nghị)', 'Bạn có chắc chắn muốn xóa file setup.php này để bảo vệ website?');
 
     render_html_layout('Trình Cài Đặt Đã Tự Động Khóa', $html, 'Cơ Chế Bảo Mật Lớp 3 (Self-Locking)');
     exit;
 }
 
-// --- XỬ LÝ THỰC THI CÀI ĐẶT (KHI SUBMIT FORM) ---
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action === 'do_install')) {
+// --- XỬ LÝ THỰC THI CÀI ĐẶT (CHỈ CHẤP NHẬN POST + CSRF TOKEN) ---
+if ($request_method === 'POST' && ($post_action === 'do_install' || $post_action === 'install')) {
+    $posted_csrf = (string)($_POST['csrf_token'] ?? '');
+    if (!setup_verify_csrf_token($posted_csrf)) {
+        http_response_code(403);
+        $html = '<div class="alert alert-danger" role="alert"><strong>403 Forbidden:</strong> Mã chống giả mạo (CSRF token) không hợp lệ. Vui lòng tải lại trang và thử lại quá trình cài đặt.</div>';
+        render_html_layout('Từ Chối Truy Cập', $html, 'Lỗi Bảo Mật (CSRF)');
+        exit;
+    }
     $db_host = trim($_POST['db_host'] ?? 'localhost');
     $db_name = trim($_POST['db_name'] ?? '');
     $db_user = trim($_POST['db_user'] ?? 'root');
@@ -793,35 +1019,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action === 'do_install')) {
     $errors = [];
     if (empty($db_name)) {
         $errors[] = 'Vui lòng nhập tên Database!';
+    } elseif (!preg_match('/^[A-Za-z0-9_$-]+$/', $db_name)) {
+        $errors[] = 'Tên Database không hợp lệ (chỉ cho phép chữ cái, số, _, -, $)!';
     }
     if (empty($db_user)) {
         $errors[] = 'Vui lòng nhập tên người dùng Database!';
     }
+    if (!preg_match('#^https?://#i', $site_url)) {
+        $errors[] = 'URL Website phải bắt đầu bằng http:// hoặc https://!';
+    }
 
-    $sql_path = __DIR__ . '/' . $sql_filename;
-    if (!file_exists($sql_path)) {
+    // Chống Path Traversal: chỉ cho phép file .sql nằm trực tiếp trong __DIR__
+    $safe_sql_filename = basename($sql_filename);
+    if ($safe_sql_filename !== $sql_filename || !preg_match('/\.sql$/i', $safe_sql_filename)) {
+        $errors[] = 'Tên file SQL không hợp lệ (chỉ chấp nhận tệp .sql trong thư mục gốc)!';
+    }
+    $sql_path = __DIR__ . '/' . $safe_sql_filename;
+    if (empty($errors) && !file_exists($sql_path)) {
         // Thử tìm file sql bất kỳ trong thư mục
         $glob_sqls = glob(__DIR__ . '/*.sql');
         if (!empty($glob_sqls)) {
             $sql_path = $glob_sqls[0];
-            $sql_filename = basename($sql_path);
+            $safe_sql_filename = basename($sql_path);
         } else {
-            $errors[] = 'Không tìm thấy file SQL cơ sở dữ liệu: ' . htmlspecialchars($sql_filename);
+            $errors[] = 'Không tìm thấy file SQL cơ sở dữ liệu: ' . $safe_sql_filename;
+        }
+    }
+    if (empty($errors)) {
+        $real_dir = realpath(__DIR__);
+        $real_sql = realpath($sql_path);
+        if ($real_sql === false || $real_dir === false || strpos($real_sql, $real_dir . DIRECTORY_SEPARATOR) !== 0) {
+            $errors[] = 'Đường dẫn file SQL nằm ngoài thư mục cài đặt cho phép!';
         }
     }
 
     if (empty($errors)) {
         try {
             // 1. Kết nối MySQL Server và tạo Database nếu chưa có
-            $pdo_init = new PDO("mysql:host={$db_host};charset=utf8mb4", $db_user, $db_pass, [
+            $pdo_init = new PDO(build_mysql_dsn($db_host), $db_user, $db_pass, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_TIMEOUT => 5
             ]);
-            $pdo_init->exec("CREATE DATABASE IF NOT EXISTS `{$db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            $safe_db_ident = str_replace('`', '``', $db_name);
+            $pdo_init->exec("CREATE DATABASE IF NOT EXISTS `{$safe_db_ident}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
             unset($pdo_init);
 
             // 2. Kết nối trực tiếp vào Database đã chọn
-            $pdo = new PDO("mysql:host={$db_host};dbname={$db_name};charset=utf8mb4", $db_user, $db_pass, [
+            $pdo = new PDO(build_mysql_dsn($db_host, $db_name), $db_user, $db_pass, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION
             ]);
 
@@ -833,7 +1077,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action === 'do_install')) {
             $tables = $tables_stmt->fetchAll(PDO::FETCH_COLUMN);
             $prefix = 'wp_';
             if (!empty($tables)) {
-                if (preg_match('/^(.*?)options$/', $tables[0], $pm)) {
+                if (preg_match('/^([A-Za-z0-9_]+)options$/', $tables[0], $pm)) {
                     $prefix = $pm[1];
                 }
             }
@@ -852,33 +1096,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action === 'do_install')) {
             update_or_create_wp_config($db_name, $db_user, $db_pass, $db_host);
 
             // 8. Hiển thị màn hình thành công
-            $html = '<div class="alert alert-success"><strong>Cài đặt hoàn tất thành công!</strong> Website của bạn đã sẵn sàng hoạt động ngay lập tức.</div>';
+            $escaped_site_url = htmlspecialchars($site_url, ENT_QUOTES, 'UTF-8');
+            $html = '<div class="alert alert-success" role="status"><strong>Cài đặt hoàn tất thành công!</strong> Website của bạn đã sẵn sàng hoạt động ngay lập tức.</div>';
             
             $html .= '<div class="card-box">';
             $html .= '  <div class="card-box-title">Thống Kê Khôi Phục Hệ Thống</div>';
-            $html .= '  <div class="creds-row"><span class="creds-label">Cơ sở dữ liệu:</span><span class="creds-value">' . htmlspecialchars($db_name) . '</span></div>';
+            $html .= '  <div class="creds-row"><span class="creds-label">Cơ sở dữ liệu:</span><span class="creds-value">' . htmlspecialchars($db_name, ENT_QUOTES, 'UTF-8') . '</span></div>';
             $html .= '  <div class="creds-row"><span class="creds-label">Câu lệnh SQL đã nạp:</span><span class="creds-value">' . number_format($executed_queries) . ' truy vấn</span></div>';
-            $html .= '  <div class="creds-row"><span class="creds-label">URL Cũ -> Mới:</span><span class="creds-value">' . htmlspecialchars($old_url ?: 'N/A') . ' &rarr; ' . htmlspecialchars($site_url) . '</span></div>';
+            $html .= '  <div class="creds-row"><span class="creds-label">URL Cũ -> Mới:</span><span class="creds-value">' . htmlspecialchars($old_url ?: 'N/A', ENT_QUOTES, 'UTF-8') . ' &rarr; ' . $escaped_site_url . '</span></div>';
             $html .= '  <div class="creds-row"><span class="creds-label">Dữ liệu Serialized cập nhật:</span><span class="creds-value">' . number_format($replaced_rows) . ' bản ghi an toàn</span></div>';
             $html .= '</div>';
 
             $html .= '<div class="card-box" style="border-left: 4px solid var(--primary);">';
-            $html .= '  <div class="card-box-title">Thông Tin Quản Trị Mặc Định</div>';
-            $html .= '  <div class="creds-row"><span class="creds-label">Tài khoản Admin:</span><span class="creds-value">admin</span></div>';
-            $html .= '  <div class="creds-row"><span class="creds-label">Mật khẩu:</span><span class="creds-value">adminpassword123</span></div>';
-            $html .= '  <div class="creds-row"><span class="creds-label">Trang Quản Trị:</span><span class="creds-value"><a href="' . htmlspecialchars($site_url) . '/wp-admin/" target="_blank">' . htmlspecialchars($site_url) . '/wp-admin/</a></span></div>';
+            $html .= '  <div class="card-box-title">Thông Tin Quản Trị WordPress</div>';
+            $html .= '  <div class="creds-row"><span class="creds-label">Tài khoản Admin:</span><span class="creds-value">Sử dụng tài khoản quản trị WordPress hiện có trong database</span></div>';
+            $html .= '  <div class="creds-row"><span class="creds-label">Trang Quản Trị:</span><span class="creds-value"><a href="' . $escaped_site_url . '/wp-admin/" target="_blank" rel="noopener noreferrer">' . $escaped_site_url . '/wp-admin/</a></span></div>';
             $html .= '</div>';
 
             $html .= '<div style="margin-bottom: 24px;">';
-            $html .= '  <a href="?action=self_destruct&token=' . urlencode($request_token) . '" class="btn btn-danger" onclick="return confirm(\'Hành động này sẽ xóa file setup.php để ngăn người khác cài đặt lại. Bạn có chắc chắn?\');">';
-            $html .= '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>';
-            $html .= '    TỰ HỦY FILE SETUP.PHP NGAY BÂY GIỜ (Khuyến Nghị Bắt Buộc)';
-            $html .= '  </a>';
+            $destruct_btn_html = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>'
+                . ' TỰ HỦY FILE SETUP.PHP NGAY BÂY GIỜ (Khuyến Nghị Bắt Buộc)';
+            $html .= render_self_destruct_form($csrf_token, $destruct_btn_html, 'Hành động này sẽ xóa file setup.php để ngăn người khác cài đặt lại. Bạn có chắc chắn?');
             $html .= '</div>';
 
             $html .= '<div style="display: flex; gap: 12px;">';
-            $html .= '  <a href="' . htmlspecialchars($site_url) . '" class="btn btn-secondary" target="_blank">Xem Website</a>';
-            $html .= '  <a href="' . htmlspecialchars($site_url) . '/wp-admin/" class="btn btn-primary" target="_blank">Đăng Nhập WP-Admin</a>';
+            $html .= '  <a href="' . $escaped_site_url . '" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">Xem Website</a>';
+            $html .= '  <a href="' . $escaped_site_url . '/wp-admin/" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Đăng Nhập WP-Admin</a>';
             $html .= '</div>';
 
             render_html_layout('Cài Đặt Thành Công', $html, 'Khôi Phục Hoàn Tất');
@@ -890,9 +1133,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action === 'do_install')) {
     }
 
     if (!empty($errors)) {
-        $error_html = '<div class="alert alert-danger"><strong>Đã xảy ra lỗi:</strong><ul style="margin-left: 20px; margin-top: 6px;">';
+        $error_html = '<div class="alert alert-danger" role="alert"><strong>Đã xảy ra lỗi:</strong><ul style="margin-left: 20px; margin-top: 6px;">';
         foreach ($errors as $err) {
-            $error_html .= '<li>' . htmlspecialchars($err) . '</li>';
+            $error_html .= '<li>' . htmlspecialchars($err, ENT_QUOTES, 'UTF-8') . '</li>';
         }
         $error_html .= '</ul></div>';
     }
@@ -910,9 +1153,9 @@ if (!empty($error_html)) {
     $html .= '<div class="alert alert-info">Hệ thống đã tự động nhận diện môi trường máy chủ. Vui lòng kiểm tra lại thông tin Database và bấm <strong>Tiến Hành Cài Đặt</strong>.</div>';
 }
 
-$html .= '<form method="POST" action="">';
+$html .= '<form method="POST" action="' . $self_script . '">';
 $html .= '  <input type="hidden" name="action" value="do_install">';
-$html .= '  <input type="hidden" name="token" value="' . htmlspecialchars($request_token) . '">';
+$html .= '  <input type="hidden" name="csrf_token" value="' . htmlspecialchars($csrf_token, ENT_QUOTES, 'UTF-8') . '">';
 
 $html .= '  <div class="grid-2">';
 $html .= '    <div class="form-group">';
@@ -922,7 +1165,7 @@ $html .= '      <div class="hint">Thường là localhost hoặc 127.0.0.1</div>
 $html .= '    </div>';
 $html .= '    <div class="form-group">';
 $html .= '      <label for="db_name">Tên Database</label>';
-$html .= '      <input type="text" id="db_name" name="db_name" class="form-control" value="' . htmlspecialchars($default_db_name) . '" required>';
+$html .= '      <input type="text" id="db_name" name="db_name" class="form-control" value="' . htmlspecialchars($default_db_name, ENT_QUOTES, 'UTF-8') . '" required>';
 $html .= '      <div class="hint">Tự động tạo mới nếu chưa tồn tại</div>';
 $html .= '    </div>';
 $html .= '  </div>';
@@ -942,18 +1185,18 @@ $html .= '  </div>';
 
 $html .= '  <div class="form-group">';
 $html .= '    <label for="site_url">URL Website (Tự động nhận diện)</label>';
-$html .= '    <input type="text" id="site_url" name="site_url" class="form-control" value="' . htmlspecialchars($detected_url) . '" required>';
+$html .= '    <input type="text" id="site_url" name="site_url" class="form-control" value="' . htmlspecialchars($detected_url, ENT_QUOTES, 'UTF-8') . '" required>';
 $html .= '    <div class="hint">Tất cả URL serialized cũ trong Flatsome/WooCommerce sẽ được thay thế an toàn sang URL này.</div>';
 $html .= '  </div>';
 
 $html .= '  <div class="form-group">';
 $html .= '    <label for="sql_file">File SQL Dữ Liệu</label>';
-$html .= '    <input type="text" id="sql_file" name="sql_file" class="form-control" value="' . htmlspecialchars($default_sql_file) . '" required>';
+$html .= '    <input type="text" id="sql_file" name="sql_file" class="form-control" value="' . htmlspecialchars($default_sql_file, ENT_QUOTES, 'UTF-8') . '" required>';
 $html .= '    <div class="hint">Tệp tin SQL đi kèm gói cài đặt trong cùng thư mục.</div>';
 $html .= '  </div>';
 
 $html .= '  <button type="submit" class="btn btn-primary" style="margin-top: 10px;">';
-$html .= '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>';
+$html .= '    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>';
 $html .= '    Tiến Hành Cài Đặt & Cấu Hình Ngay';
 $html .= '  </button>';
 $html .= '</form>';

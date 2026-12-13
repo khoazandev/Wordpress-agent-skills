@@ -4,8 +4,8 @@
  *
  * Responsibilities:
  * 1. CLI entrypoint supporting all control flags (--path, --output, --parent-theme-mode,
- *    --regenerate-salts, --clean-inactive-plugins, --skip-clean, --skip-db, --themes-only,
- *    --auth-token, --php-fallback-dump, --dry-run, --help).
+ *    --custom-plugins, --regenerate-salts, --clean-inactive-plugins, --skip-clean, --skip-db,
+ *    --themes-only, --auth-token, --php-fallback-dump, --dry-run, --help).
  * 2. Orchestrates full sequential packaging pipeline:
  *    Step 1: cleanProject()       (cleaner.mjs)
  *    Step 2: patchConfig()        (config_patcher.mjs)
@@ -28,7 +28,7 @@ import { cleanProject } from './cleaner.mjs';
 import { patchConfig } from './config_patcher.mjs';
 import { dumpDatabase } from './db_sanitizer.mjs';
 import { buildInstaller, generateAuthToken, extractDbName } from './installer_builder.mjs';
-import { bundleProject } from './bundler.mjs';
+import { bundleProject, detectThemeHierarchy, calculateDirSize } from './bundler.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,6 +95,7 @@ export function parseArgs(rawArgs = process.argv.slice(2)) {
     path: path.resolve(process.cwd()),
     output: null,
     parentThemeMode: 'bundle',
+    customPlugins: [],
     regenerateSalts: false,
     cleanInactivePlugins: false,
     skipClean: false,
@@ -123,6 +124,12 @@ export function parseArgs(rawArgs = process.argv.slice(2)) {
       result.parentThemeMode = arg.slice(20);
     } else if (arg === '--parent-theme-mode' && i + 1 < rawArgs.length) {
       result.parentThemeMode = rawArgs[++i];
+    } else if (arg.startsWith('--custom-plugins=')) {
+      const items = arg.slice(17).split(',').map(s => s.trim()).filter(Boolean);
+      result.customPlugins.push(...items);
+    } else if (arg === '--custom-plugins' && i + 1 < rawArgs.length) {
+      const items = rawArgs[++i].split(',').map(s => s.trim()).filter(Boolean);
+      result.customPlugins.push(...items);
     } else if (arg === '--regenerate-salts') {
       result.regenerateSalts = true;
     } else if (arg === '--clean-inactive-plugins') {
@@ -170,6 +177,7 @@ Options:
   --path=<path>                WordPress project root directory (default: current directory)
   --output=<dir>               Output directory for handover packages (default: <path>/dong_goi_du_an)
   --parent-theme-mode=<mode>   Parent theme mode: 'bundle' (default) or 'external-license'
+  --custom-plugins=<slugs>     Comma-separated custom plugin slugs to package separately
   --regenerate-salts           Regenerate 64-char security keys & salts in wp-config.php
   --clean-inactive-plugins     Remove inactive plugins after DB whitelist verification
   --skip-clean                 Skip development junk & cache cleaner step
@@ -366,18 +374,18 @@ export async function runHandover(options = {}) {
 
   const sqlFilename = `${dbName}_database.sql`;
   const targetSqlPath = path.join(resolvedOutputDir, sqlFilename);
-  const rootSqlPath = path.join(resolvedPath, sqlFilename);
 
   if (skipDb) {
     console.log('\n[3/5] ⏭️  Skipping database dump (--skip-db enabled)');
   } else if (dryRun) {
     console.log('\n[3/5] [DRY RUN] Database sanitization and dump simulated');
+    const existingSqlSize = fs.existsSync(targetSqlPath) ? calculateDirSize(targetSqlPath) : 0;
     dumpResult = {
       dumpPath: targetSqlPath,
-      sizeBytes: 15728640, // Simulated 15 MB
-      tableCount: 28,
+      sizeBytes: existingSqlSize,
+      tableCount: 0,
       method: 'simulated_dry_run',
-      transientsPurged: { transientsDeleted: 12, logsDeleted: 0 }
+      transientsPurged: { transientsDeleted: 0, logsDeleted: 0 }
     };
   } else {
     console.log('\n[3/5] 💾 Sanitizing database and dumping MySQL schema...');
@@ -390,15 +398,6 @@ export async function runHandover(options = {}) {
     console.log(`      ✓ Tables exported:   ${dumpResult.tableCount}`);
     console.log(`      ✓ Dump file size:    ${sqlSize.formatted} (${dumpResult.sizeBytes.toLocaleString()} bytes)`);
     console.log(`      ✓ Transients purged: ${dumpResult.transientsPurged.transientsDeleted}`);
-
-    // Copy to project root so bundler stages it inside Full Website zip
-    if (fs.existsSync(targetSqlPath)) {
-      try {
-        fs.copyFileSync(targetSqlPath, rootSqlPath);
-      } catch {
-        // ignore
-      }
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -424,13 +423,6 @@ export async function runHandover(options = {}) {
     authToken = installerResult.authToken;
     console.log(`      ✓ Generated setup.php: ${installerResult.installerPath}`);
     console.log(`      ✓ Secret Auth Token:  ${authToken}`);
-
-    // Also copy to project root so bundler stages it in Full Website zip
-    try {
-      fs.copyFileSync(installerResult.installerPath, path.join(resolvedPath, 'setup.php'));
-    } catch {
-      // ignore
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -440,45 +432,111 @@ export async function runHandover(options = {}) {
   const packages = [];
 
   if (dryRun) {
-    console.log('      [DRY RUN] Staging and zip archive packaging simulated');
-    packages.push({
-      name: 'flatsome.zip',
-      path: path.join(resolvedOutputDir, 'flatsome.zip'),
-      sizeBytes: 12450000
-    });
-    packages.push({
-      name: 'flatsome-child.zip',
-      path: path.join(resolvedOutputDir, 'flatsome-child.zip'),
-      sizeBytes: 125000
-    });
-    packages.push({
-      name: 'themes',
-      path: path.join(resolvedOutputDir, 'themes'),
-      sizeBytes: 25000000
-    });
-    if (!themesOnly) {
-      const fullZipName = `${folderName}_Full_Website.zip`;
+    console.log('      [DRY RUN] Staging and zip archive packaging simulated using real project metadata');
+    const projectName = options.projectName || folderName;
+    const { childTheme, parentTheme } = detectThemeHierarchy(resolvedPath, options.activeTheme);
+    const srcThemesDir = path.join(resolvedPath, 'wp-content', 'themes');
+
+    const parentThemePath = parentTheme ? path.join(srcThemesDir, parentTheme) : null;
+    const childThemePath = childTheme ? path.join(srcThemesDir, childTheme) : null;
+    const hasParentTheme = Boolean(parentThemePath && fs.existsSync(parentThemePath));
+    const hasChildTheme = Boolean(childThemePath && fs.existsSync(childThemePath));
+    const parentThemeSize = hasParentTheme ? calculateDirSize(parentThemePath) : 0;
+    const childThemeSize = hasChildTheme ? calculateDirSize(childThemePath) : 0;
+
+    if (parentThemeMode === 'bundle' && hasParentTheme) {
       packages.push({
-        name: fullZipName,
-        path: path.join(resolvedOutputDir, fullZipName),
-        sizeBytes: 136314880 // 130 MiB / 136.31 MB
+        name: `${parentTheme}.zip`,
+        path: path.join(resolvedOutputDir, `${parentTheme}.zip`),
+        sizeBytes: parentThemeSize
       });
+    }
+    if (hasChildTheme) {
       packages.push({
-        name: `${folderName}.zip`,
-        path: path.join(resolvedOutputDir, `${folderName}.zip`),
-        sizeBytes: 136314880
+        name: `${childTheme}.zip`,
+        path: path.join(resolvedOutputDir, `${childTheme}.zip`),
+        sizeBytes: childThemeSize
       });
     }
     packages.push({
+      name: 'themes',
+      path: path.join(resolvedOutputDir, 'themes'),
+      sizeBytes: (parentThemeMode === 'bundle' ? parentThemeSize : 0) + childThemeSize
+    });
+
+    if (parentThemeMode === 'external-license') {
+      packages.push({
+        name: 'LICENSE_NOTICE.txt',
+        path: path.join(resolvedOutputDir, 'LICENSE_NOTICE.txt'),
+        sizeBytes: 0
+      });
+      packages.push({
+        name: 'PARENT_THEME_INSTRUCTIONS.txt',
+        path: path.join(resolvedOutputDir, 'PARENT_THEME_INSTRUCTIONS.txt'),
+        sizeBytes: 0
+      });
+    }
+
+    if (!themesOnly) {
+      // Custom plugins specified via options.customPlugins / --custom-plugins
+      const customPluginSlugs = new Set();
+      if (Array.isArray(options.customPlugins)) {
+        for (const p of options.customPlugins) {
+          const slug = String(p || '').trim().replace(/\\/g, '/').split('/')[0];
+          if (slug && slug !== '.' && slug !== '..') {
+            customPluginSlugs.add(slug);
+          }
+        }
+      }
+      const srcPluginsDir = path.join(resolvedPath, 'wp-content', 'plugins');
+      for (const slug of customPluginSlugs) {
+        const pluginDir = path.join(srcPluginsDir, slug);
+        if (fs.existsSync(pluginDir)) {
+          packages.push({
+            name: `${slug}.zip`,
+            path: path.join(resolvedOutputDir, `${slug}.zip`),
+            sizeBytes: calculateDirSize(pluginDir)
+          });
+        }
+      }
+
+      // Compute real source project size (excluding output dir, staging dir, and VCS/agent dirs)
+      const ignoredRootDirs = new Set([
+        '_staging_handover', '.git', '.github', '.vscode', '.idea',
+        '.gemini', '.claude', '.codex', '.agents', '.cursor', 'node_modules', 'scratch'
+      ]);
+      let projectSizeBytes = 0;
+      for (const entry of fs.readdirSync(resolvedPath, { withFileTypes: true })) {
+        const entryFull = path.resolve(resolvedPath, entry.name);
+        if (entryFull === resolvedOutputDir || entryFull.startsWith(resolvedOutputDir + path.sep)) continue;
+        if (entry.isDirectory() && ignoredRootDirs.has(entry.name)) continue;
+        projectSizeBytes += calculateDirSize(entryFull);
+      }
+
+      const fullZipName = `${projectName}_Full_Website.zip`;
+      packages.push({
+        name: fullZipName,
+        path: path.join(resolvedOutputDir, fullZipName),
+        sizeBytes: projectSizeBytes
+      });
+      packages.push({
+        name: `${projectName}.zip`,
+        path: path.join(resolvedOutputDir, `${projectName}.zip`),
+        sizeBytes: projectSizeBytes
+      });
+    }
+
+    const setupTemplatePath = path.resolve(__dirname, '../templates/setup-template.php');
+    packages.push({
       name: 'setup.php',
       path: path.join(resolvedOutputDir, 'setup.php'),
-      sizeBytes: 18450
+      sizeBytes: fs.existsSync(setupTemplatePath) ? calculateDirSize(setupTemplatePath) : 0
     });
     if (!skipDb) {
       packages.push({
         name: sqlFilename,
         path: targetSqlPath,
-        sizeBytes: dumpResult ? dumpResult.sizeBytes : 15728640
+        sizeBytes: dumpResult ? dumpResult.sizeBytes : 0
       });
     }
   } else {
@@ -488,7 +546,16 @@ export async function runHandover(options = {}) {
       projectName: options.projectName || folderName,
       activePlugins: options.activePlugins,
       activeTheme: options.activeTheme,
-      customPlugins: options.customPlugins
+      customPlugins: options.customPlugins,
+      onStaged: (stagingDir) => {
+        // Stage setup.php and SQL dump inside isolated stagingDir without polluting the source webroot
+        if (installerResult && fs.existsSync(installerResult.installerPath)) {
+          fs.copyFileSync(installerResult.installerPath, path.join(stagingDir, 'setup.php'));
+        }
+        if (!skipDb && fs.existsSync(targetSqlPath)) {
+          fs.copyFileSync(targetSqlPath, path.join(stagingDir, sqlFilename));
+        }
+      }
     });
 
     for (const pkg of bundlerResult.packages) {
@@ -537,8 +604,8 @@ export async function runHandover(options = {}) {
 
   renderTable(table, totalBytes);
 
-  // Print Setup URL and Access Credentials
-  const setupUrl = `http://localhost/${folderName}/setup.php?key=${authToken}`;
+  // Print Setup URL and Access Credentials (never append authToken to URL query string)
+  const setupUrl = `http://localhost/${folderName}/setup.php`;
   console.log('\n================================================================================');
   console.log('🎉 HANDOVER PACKAGE READY FOR CLIENT DELIVERY!');
   console.log('================================================================================');
